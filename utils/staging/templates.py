@@ -1,41 +1,29 @@
 #!/usr/bin/env python3
-"""Stage published brain *templates* as a Parrot-ready BIDS dataset.
+"""Stage brain *templates* as a Parrot-ready BIDS dataset.
 
-Unlike the cohort stagers (``lemon.py``, ``hcp.py``) this one has no subject loop over a
-directory tree: it stages fixed, hand-picked template heads as pseudo-subjects, so
-Parrot can produce subject-independent reference / fallback forward models.
+Stages fixed, hand-picked template heads as pseudo-subjects, so Parrot can produce
+subject-independent reference / fallback forward models:
 
   sub-MNI09b       ICBM152 2009b nonlinear asymmetric, 0.5 mm  (T1w + T2w + PDw)
-  sub-OMM1         Oxford-MM-1 v1, 1 mm                        (T1w + FLAIR, T1-only recon)
+  sub-OMM1         Oxford-MM-1 v1, 1 mm                        (T1w + FLAIR; OMM DTI tensor)
   sub-MNI152NLin6  FSL MNI152 6th gen, 1 mm                    (T1w; FSL HCP1065 DTI tensor)
   sub-HCP07        HCP average from Nicola, 0.7 mm             (T1w)
   sub-LEMONyoung   LEMON-MM young (N=152), MMORF, 1 mm         (T1w + T2w; LEMON DTI tensor)
   sub-LEMONold     LEMON-MM old (N=72), MMORF, 1 mm            (T1w + T2w; LEMON DTI tensor)
 
-A third candidate, the IIT Human Brain Atlas, was **dropped**: its ``IITmean_t1`` is
-skull-stripped (brain only), and charm / BEM / electrode placement / the leadfield all
-need an intact head, so it cannot yield a forward model. Its tensor lives on FSL's
-MNI152 grid, so it would pair with sub-MNI152NLin6; FSL's own HCP1065 tensor (same grid,
-1065 subjects) was preferred.
+No template ships raw DWI, only a *fitted* tensor, so QSIPrep/QSIRecon cannot run.
+Instead the tensor is converted and written straight to the path the orchestrator's
+``anisotropy`` stage reads (``inject_tensor``); that stage only checks the file exists.
 
-Neither template ships raw DWI (OMM and FSL HCP1065 have only *fitted* tensors; IIT's "HARDI"
-file is 28 spherical-harmonic ODF coefficients), and there is no ``.bval``/``.bvec``
-anywhere, so QSIPrep/QSIRecon cannot run. No ``dwi/`` folder is staged. Instead, WM
-anisotropy is obtained by **injecting the fitted tensor straight into the derivatives
-tree** at the path the orchestrator's ``anisotropy`` stage gates on -- see
-``inject_tensor`` below. That stage is gated purely on the file existing (there is no
-``HAS_DWI`` check), so writing it before launching is all that is needed.
+Images are copied **byte-faithfully** (no nibabel round-trip); ``assert_clean_geometry``
+checks they need none of the header cleaning the cohort stagers do.
 
-Copies here are **byte-faithful**: MNI's ``.nii``
-is gzipped and the ``.nii.gz`` files copied verbatim, with no nibabel round-trip. The cohort stagers use ``common.clean_voxel_size``
-to snap a float32 voxel-size artifact, but both templates already have exact voxel sizes
-(0.5 and 1.0), so cleaning would be a pure no-op on the geometry while needlessly
-rewriting MNI's int16 + ``scl_slope``/``scl_inter`` intensity scaling. ``assert_clean_
-geometry`` asserts the precondition that lets us skip it.
+Usage: ``bin/stage.sh templates <src_root> <bids_root> [sub-X ...]`` -- with subject IDs,
+only those are staged, so adding a template never rewrites processed subjects.
 
 Runs INSIDE the parrot_mri_reconstruction image (the host has no nibabel), with the
 template source root mounted read-only at /src and the target BIDS root read-write at
-/dst. Launch via bin/stage.sh.
+/dst.
 """
 from __future__ import annotations
 
@@ -87,14 +75,8 @@ SUBJECT_OVERRIDES: dict[str, dict[str, bool]] = {
 # =============================================================================
 
 def assert_clean_geometry(path: Path) -> nib.Nifti1Image:
-    """Assert a source volume needs no header hygiene, so a byte copy is safe.
-
-    The cohort stagers snap float32 voxel-size noise (1.0000009 -> 1.0) because
-    FastSurfer's surf-stage conform rejects vox_size > 1.0. Templates are published on
-    exact grids, so instead of rewriting the file we *check* the precondition -- and fail
-    loudly if a future source ever violates it, rather than silently shipping a header
-    FastSurfer will choke on.
-    """
+    """Assert a volume is 3D with exact voxel sizes <= 1 mm (FastSurfer's conform rejects
+    > 1.0, e.g. a float32 artifact like 1.0000009), so a byte copy is safe."""
     img = nib.load(path)
     # Compare in float32 (the header's type): 0.7 mm is stored as 0.69999999, which is exact.
     zooms = np.asarray(img.header.get_zooms()[:3], dtype=np.float32)
@@ -108,11 +90,7 @@ def assert_clean_geometry(path: Path) -> nib.Nifti1Image:
 
 
 def copy_nii(src: Path, dst: Path) -> None:
-    """Copy a NIfTI byte-faithfully, gzipping a bare ``.nii`` on the way.
-
-    No nibabel round-trip: the header (including MNI's int16 ``scl_slope``/``scl_inter``
-    intensity scaling) reaches the destination bit-for-bit.
-    """
+    """Copy a NIfTI byte-faithfully, gzipping a bare ``.nii`` on the way."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if src.suffix == ".gz":
         shutil.copyfile(src, dst)
@@ -132,7 +110,7 @@ def write_sidecar(dst_nii: Path, source: Path, url: str | None, description: str
     dst_nii.with_name(dst_nii.name.replace(".nii.gz", ".json")).write_text(json.dumps(meta, indent=2))
 
 
-def stage_volume(src: Path, dst: Path, url: str, description: str) -> None:
+def stage_volume(src: Path, dst: Path, url: str | None, description: str) -> None:
     assert_clean_geometry(src)
     copy_nii(src, dst)
     write_sidecar(dst, src, url, description)
@@ -157,12 +135,10 @@ def stage_mni09b() -> None:
 
 
 def stage_omm1() -> None:
-    """Oxford-MM-1: T1w (whole head) + FLAIR (archival) + DTI sourcedata.
+    """Oxford-MM-1: T1w + FLAIR (archival) + DTI sourcedata.
 
-    The second OMM contrast is a T2-FLAIR, not a T2. charm keys on CSF signal, which
-    FLAIR nulls by construction, so feeding it would actively mislead the segmentation.
-    Naming it ``_FLAIR`` keeps the recon T1-only: Parrot auto-discovers T1w/T2w only and
-    no longer consults FLAIR at all.
+    Staged as ``_FLAIR``, not ``_T2w``: FLAIR nulls CSF, which charm needs, and Parrot only
+    picks up T1w/T2w, so the recon stays T1-only.
     """
     sub, src, out = "sub-OMM1", SRC_ROOT / OMM_DIR, DST_ROOT / "sub-OMM1" / "anat"
     print(f"\n=== staging {sub} (Oxford-MM-1, 1 mm) ===")
@@ -207,10 +183,10 @@ def stage_lemon(cohort: str) -> None:
                  f"{label}: MPRAGEised T1 (UNI x INV2 weight), 1 mm")
     stage_volume(src / f"{name}_T2_head.nii.gz", out / f"{sub}_T2w.nii.gz", None,
                  f"{label}: T2w whole head, 1 mm")
-    copy_dti_sourcedata(src, LEMON_DTI[cohort], "", label, sub)
+    copy_dti_sourcedata(src, LEMON_DTI[cohort], None, label, sub)
 
 
-def copy_dti_sourcedata(src: Path, dti: dict, url: str, label: str, sub: str) -> None:
+def copy_dti_sourcedata(src: Path, dti: dict, url: str | None, label: str, sub: str) -> None:
     """Copy a template's fitted tensor + its shipped validation maps into sourcedata."""
     sd = DST_ROOT / "sourcedata" / dti["dir"]
     sd.mkdir(parents=True, exist_ok=True)
@@ -220,18 +196,16 @@ def copy_dti_sourcedata(src: Path, dti: dict, url: str, label: str, sub: str) ->
     (sd / "README.md").write_text(
         f"# {label} fitted DTI (sourcedata)\n\n"
         f"Copied verbatim from `{src}`{f' ({url})' if url else ''}.\n\n"
-        f"`{dti['tensor']}` is a *fitted* tensor -- there is no raw DWI for this\n"
-        "template, so QSIPrep/QSIRecon cannot run. It is converted (FSL -> MRtrix component\n"
-        "order, image -> scanner-RAS frame) and injected into\n"
-        f"`derivatives/dwitensor/{sub}/` by `utils/staging/templates.py`, which is where the\n"
-        "orchestrator's `anisotropy` stage picks it up. The other files are shipped\n"
-        "references (brain mask, and eigenvalue/FA maps where available) for that conversion.\n"
+        f"`{dti['tensor']}` is a fitted tensor (no raw DWI exists). `utils/staging/templates.py`\n"
+        f"converts it (FSL -> MRtrix order, image -> scanner-RAS frame) into\n"
+        f"`derivatives/dwitensor/{sub}/`, where the `anisotropy` stage reads it. The other\n"
+        "files are references used to validate that conversion.\n"
     )
     print(f"  sourcedata/{dti['dir']}/  <- tensor + validation references")
 
 
 # =============================================================================
-# OMM DTI tensor -> injected derivatives/dwitensor
+# DTI tensor -> injected derivatives/dwitensor
 # =============================================================================
 
 # File names of each template's fitted tensor and its shipped validation maps.
@@ -281,11 +255,6 @@ def mrtrix6_to_mat(d6: np.ndarray) -> np.ndarray:
     return M
 
 
-def mat_to_mrtrix6(M: np.ndarray) -> np.ndarray:
-    """(..., 3, 3) symmetric -> (..., 6) MRtrix components."""
-    return np.stack([M[..., i, j] for i, j in [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]], axis=-1)
-
-
 def fa_from_mat(M: np.ndarray) -> np.ndarray:
     """Fractional anisotropy of a batch of symmetric 3x3 tensors (frame-invariant)."""
     ev = np.linalg.eigvalsh(M)
@@ -330,27 +299,17 @@ def decide_tensor_frame(mats: np.ndarray, fa: np.ndarray, mask: np.ndarray, affi
                         fa_min: float) -> bool:
     """Decide whether the tensor components need a frame change, and return True if so.
 
-    FSL expresses tensor components in the **image** frame; the Parrot consumer reads
-    them in **scanner-RAS**. OMM's (and FSL MNI152's) affine direction matrix is diag(-1, 1, 1), so if the
-    image-frame reading holds, the RAS tensor is ``R S R^T`` with ``R = diag(-1, 1, 1)``
-    -- i.e. ``xy`` and ``xz`` flip sign.
+    FSL writes tensor components in the **image** frame; the Parrot consumer reads
+    **scanner-RAS**. With an affine of diag(-1, 1, 1) (all templates here) the two differ
+    by ``R S R^T``, ``R = diag(-1, 1, 1)``: ``xy`` and ``xz`` flip sign.
 
-    Getting this wrong is *silent*: a reflection preserves every eigenvalue, so FA/MD/L1
-    checks pass either way, and it even preserves axis-aligned tracts, so the usual
-    corpus-callosum (L-R) and corticospinal (S-I) sanity checks pass too. Left-right
-    symmetry tests are degenerate here as well -- the ambiguity **is** the mirror.
-
-    So we decide it against a reference whose frame is unambiguous: the local geometry of
-    the FA map itself. Fibre bundles are tubular, so FA is near-constant along the bundle
-    axis and falls off across it; the FA gradient is therefore perpendicular to the axis,
-    and the axis is the *smallest*-eigenvalue eigenvector of the FA structure tensor
-    ``G_sigma * (grad FA)(grad FA)^T``. That comes purely from spatial derivatives mapped
-    through the affine, so its frame is fixed by definition.
-
-    We then score both hypotheses by mean ``|V1 . axis|`` over voxels where the axis is
-    well defined (tubular, not sheet-like) *and* clearly oblique -- ``|axis_x|`` and
-    ``|axis_z|`` both substantial, because an axis-aligned voxel is invariant under the
-    flip and carries no information.
+    A wrong frame is *silent*: a mirror keeps every eigenvalue and every axis-aligned
+    tract (CC, CST), so FA/MD and those sanity checks pass either way. We therefore
+    compare V1 with a reference whose frame is unambiguous: the bundle axis from the FA
+    map's structure tensor (FA is constant along a bundle, so the axis is the
+    smallest-eigenvalue direction of ``G * (grad FA)(grad FA)^T``). Both hypotheses are
+    scored by mean ``|V1 . axis|`` on tubular, clearly oblique voxels -- axis-aligned
+    voxels look the same under the flip and carry no information.
     """
     print("\n  --- component-frame test (structure tensor of FA) ---")
     A = affine[:3, :3]
@@ -407,9 +366,7 @@ def decide_tensor_frame(mats: np.ndarray, fa: np.ndarray, mask: np.ndarray, affi
     flip = margin > 0
     print(f"    DECISION: {'FLIP xy/xz (components were in the image frame)' if flip else 'NO FLIP (components already scanner-RAS)'}")
 
-    # Secondary, more general read of the same data: the strict discriminability
-    # condition is |axis_x| large AND the axis not purely x-aligned. Reported only as a
-    # consistency check on the (narrower) |x| & |z| criterion actually used above.
+    # Cross-check on a wider oblique set (|x| large, axis not purely along x).
     gen = (np.abs(axis[:, 0]) > ST_OBLIQUE) & (np.hypot(axis[:, 1], axis[:, 2]) > ST_OBLIQUE) & tube
     if gen.sum() >= ST_MIN_VOXELS:
         a2 = axis[gen]
@@ -422,16 +379,11 @@ def decide_tensor_frame(mats: np.ndarray, fa: np.ndarray, mask: np.ndarray, affi
     return flip
 
 
-def inject_tensor(sub: str, dti: dict, url: str, label: str) -> None:
-    """Convert a template's fitted DTI tensor and write it where ``anisotropy`` looks for it.
+def inject_tensor(sub: str, dti: dict, url: str | None, label: str) -> None:
+    """Convert a template's fitted DTI tensor and write it where ``anisotropy`` reads it.
 
-    Space is the easy half: the tensor shares its affine exactly with the template T1,
-    which we stage byte-faithfully as the BIDS T1w, and which ``ingest.py`` copies
-    unchanged into ``raw/<sub>/T1.nii.gz``. Mesh space *is* that
-    world space, so the spatial transform is the identity -- the same situation as the
-    HCP path, which likewise writes ``space-T1`` directly. What is left is the two
-    *component* conventions: order (``verify_component_order``) and frame
-    (``decide_tensor_frame``).
+    The tensor shares the staged T1w's affine, and mesh space is that T1's world space,
+    so no resampling is needed -- only the component order and frame are converted.
     """
     print(f"\n=== injecting {sub} DTI tensor into derivatives/dwitensor ===")
     src = DST_ROOT / "sourcedata" / dti["dir"]
@@ -506,12 +458,10 @@ STAGERS = {"sub-MNI09b": stage_mni09b, "sub-OMM1": stage_omm1,
            **{f"sub-LEMON{c}": (lambda c=c: stage_lemon(c)) for c in LEMON_COHORTS}}
 TENSORS = {"sub-OMM1": (OMM_DTI, OMM_URL, "Oxford-MM-1"),
            "sub-MNI152NLin6": (HCP1065_DTI, FSL_URL, "FSL HCP1065"),
-           **{f"sub-LEMON{c}": (LEMON_DTI[c], "", f"LEMON-MM-{c}") for c in LEMON_COHORTS}}
+           **{f"sub-LEMON{c}": (LEMON_DTI[c], None, f"LEMON-MM-{c}") for c in LEMON_COHORTS}}
 
 
 def main() -> None:
-    # Optional subject args stage only those, so adding a template never rewrites the
-    # inputs (and injected tensors) of subjects that are already processed.
     selected = sys.argv[1:] or SUBJECTS
     unknown = set(selected) - set(SUBJECTS)
     if unknown:
