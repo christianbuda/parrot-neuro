@@ -6,7 +6,7 @@
 # directly). Array element k runs lines [k*G+1, k*G+G] of $OPTIM_TASKS_FILE
 # (G = $OPTIM_GPUS_PER_NODE) concurrently, each pinned to its own GPU via
 # CUDA_VISIBLE_DEVICES. Task lines are what `gpu_fit.py tasks` writes:
-#     pixi run python examples/article/gpu_fit.py <fit|recovery|fresh-noise> ...
+#     pixi run python examples/article/gpu_fit.py <fit|recovery|fresh-noise|coupling> ...
 # run here as `pixi run --as-is python -u ...` from $REPO (compute nodes are
 # offline). A task whose log already ends in a success line is skipped, so
 # resubmitting the same task file only reruns what failed or never finished.
@@ -49,7 +49,7 @@ for g in $(seq 0 $((G - 1))); do
     [ "$i" -lt "${#LINES[@]}" ] || break
     line="${LINES[$i]}"
     log="$LOGDIR/task_$(printf %03d "$i").log"
-    if [ -f "$log" ] && grep -q -E '^\[(fit .*|recovery|fresh-noise)\] (done|->)' "$log"; then
+    if [ -f "$log" ] && grep -q -E '^\[(fit .*|recovery|fresh-noise|coupling)\] (done|->)' "$log"; then
         echo "SKIP  task $i (already done: $log)"; continue
     fi
     # gpu_fit.py args after the `pixi run python` prefix (paths have no spaces)

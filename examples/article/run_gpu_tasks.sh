@@ -24,7 +24,7 @@ run_queue() {
   local gpu="$1"; shift
   for i in "$@"; do
     local log="$LOG_DIR/task_$(printf %03d "$i").log"
-    if [ -f "$log" ] && grep -q -E '^\[(fit .*|recovery|fresh-noise)\] (done|->)' "$log"; then
+    if [ -f "$log" ] && grep -q -E '^\[(fit .*|recovery|fresh-noise|coupling)\] (done|->)' "$log"; then
       echo "[gpu $gpu] task $i already done -- skipped"; continue
     fi
     echo "[gpu $gpu] task $i: ${LINES[$i]}"

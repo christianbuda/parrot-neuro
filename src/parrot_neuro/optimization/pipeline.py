@@ -259,31 +259,7 @@ def fit(ctx: ExperimentContext, on_epoch=None) -> FitResult:
     if ctx.cfg.schedule == "joint":
         return _fit_joint(ctx, on_epoch=on_epoch)
 
-    eeg_loss_fn = None
-    if ctx.dataset is not None:
-        eeg_loss_fn = make_eeg_loss_fn(
-            ctx.simulators.simulator_eeg, ctx.mask_cortical, ctx.idx_min, ctx.idx_max, ctx.cfg.dt,
-            settle_ms=ctx.cfg.eeg_settle_ms, stride_ms=ctx.cfg.eeg_stride_ms,
-            gamma_weight=ctx.cfg.gamma_weight, gamma_idx_min=ctx.gamma_idx_min, gamma_idx_max=ctx.gamma_idx_max,
-        )
-
-    # fc and dfc targets are always built -- the combined BOLD loss always
-    # computes both terms (from one simulated trajectory), weighted by
-    # cfg.bold_fc_weight/bold_dfc_weight (either at 0 recovers a single-mode fit).
-    centers = jnp.linspace(-1.0, 1.0, ctx.cfg.dfc_n_bins)
-    target_psd_band = _target_bold_psd_band(ctx) if ctx.cfg.bold_psd_weight > 0 else None
-    bold_loss_fn = make_bold_loss_fn(
-        ctx.simulators.simulator_bold,
-        target_fc_vec=_target_fc_vec(ctx), target_dfc_hist=_target_dfc_hist(ctx, centers),
-        skip_t=ctx.cfg.bold_skip_trs, tr_ms=ctx.cfg.tr_ms,
-        dfc_window_trs=ctx.cfg.dfc_window_trs, dfc_step_trs=ctx.cfg.dfc_step_trs,
-        dfc_centers=centers, dfc_k_min=ctx.cfg.dfc_kmin, dfc_sigma=ctx.cfg.dfc_sigma,
-        fc_weight=ctx.cfg.bold_fc_weight, dfc_weight=ctx.cfg.bold_dfc_weight,
-        bandpass_low=ctx.cfg.bold_bandpass_low, bandpass_high=ctx.cfg.bold_bandpass_high,
-        bandpass_order=ctx.cfg.bold_bandpass_order,
-        psd_weight=ctx.cfg.bold_psd_weight, target_psd_band=target_psd_band,
-        psd_nperseg=ctx.cfg.bold_psd_nperseg_trs, psd_noverlap=ctx.cfg.bold_psd_noverlap_trs,
-    )
+    eeg_loss_fn, bold_loss_fn = make_loss_fns(ctx)
 
     update_steps_fn = make_lbfgs_update_steps if ctx.cfg.optimizer == "lbfgs" else make_update_steps
     eeg_update_step, bold_update_step = update_steps_fn(
@@ -325,6 +301,42 @@ def fit(ctx: ExperimentContext, on_epoch=None) -> FitResult:
         early_stop_min_delta=ctx.cfg.early_stop_min_delta,
         on_epoch=on_epoch,
     )
+
+
+def make_loss_fns(ctx: ExperimentContext):
+    """The two separate per-loss functions of the alternating/phased
+    schedules, ``(eeg_loss_fn, bold_loss_fn)``, built against ``ctx``'s own
+    simulators and targets (``eeg_loss_fn`` is ``None`` without a dataset).
+    The joint loss is exactly ``joint_eeg_weight * eeg_loss_fn +
+    joint_bold_weight * bold_loss_fn`` (same numeric cores), so these also
+    give each loss's own gradient at any point of a joint fit.
+    """
+    eeg_loss_fn = None
+    if ctx.dataset is not None:
+        eeg_loss_fn = make_eeg_loss_fn(
+            ctx.simulators.simulator_eeg, ctx.mask_cortical, ctx.idx_min, ctx.idx_max, ctx.cfg.dt,
+            settle_ms=ctx.cfg.eeg_settle_ms, stride_ms=ctx.cfg.eeg_stride_ms,
+            gamma_weight=ctx.cfg.gamma_weight, gamma_idx_min=ctx.gamma_idx_min, gamma_idx_max=ctx.gamma_idx_max,
+        )
+
+    # fc and dfc targets are always built -- the combined BOLD loss always
+    # computes both terms (from one simulated trajectory), weighted by
+    # cfg.bold_fc_weight/bold_dfc_weight (either at 0 recovers a single-mode fit).
+    centers = jnp.linspace(-1.0, 1.0, ctx.cfg.dfc_n_bins)
+    target_psd_band = _target_bold_psd_band(ctx) if ctx.cfg.bold_psd_weight > 0 else None
+    bold_loss_fn = make_bold_loss_fn(
+        ctx.simulators.simulator_bold,
+        target_fc_vec=_target_fc_vec(ctx), target_dfc_hist=_target_dfc_hist(ctx, centers),
+        skip_t=ctx.cfg.bold_skip_trs, tr_ms=ctx.cfg.tr_ms,
+        dfc_window_trs=ctx.cfg.dfc_window_trs, dfc_step_trs=ctx.cfg.dfc_step_trs,
+        dfc_centers=centers, dfc_k_min=ctx.cfg.dfc_kmin, dfc_sigma=ctx.cfg.dfc_sigma,
+        fc_weight=ctx.cfg.bold_fc_weight, dfc_weight=ctx.cfg.bold_dfc_weight,
+        bandpass_low=ctx.cfg.bold_bandpass_low, bandpass_high=ctx.cfg.bold_bandpass_high,
+        bandpass_order=ctx.cfg.bold_bandpass_order,
+        psd_weight=ctx.cfg.bold_psd_weight, target_psd_band=target_psd_band,
+        psd_nperseg=ctx.cfg.bold_psd_nperseg_trs, psd_noverlap=ctx.cfg.bold_psd_noverlap_trs,
+    )
+    return eeg_loss_fn, bold_loss_fn
 
 
 def _fit_joint(ctx: ExperimentContext, on_epoch=None) -> FitResult:

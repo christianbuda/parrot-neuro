@@ -430,6 +430,53 @@ case "$CMD" in
         else echo "[conditions] submitted: $("${cmd[@]}")  Watch: squeue --me -n parrot-optim-cond"; fi
         ;;
 
+    coupling)
+        # Coupling tests on the finished held-out condition fits (gpu_fit.py
+        # coupling): glued JR(eeg-only)+WC(bold-only) model, per-loss gradients,
+        # alpha AEC -- forward only, one subject per GPU (~30-40 min each),
+        # COUPLING_GPUS_PER_NODE (default 4) per node. Reads
+        # $COND_OUT/conditions, writes $COND_OUT/coupling/atlas-<n>/<id>_coupling.
+        shift || true
+        COND_OUT="${COND_OUT:-$WORKDIR/parrot/heldout_conditions}"
+        case "$COND_OUT" in /*) ;; *) echo "ERROR: COND_OUT must be an absolute path, got '$COND_OUT'" >&2; exit 1 ;; esac
+        [ -d "$COND_OUT/conditions" ] || { echo "ERROR: no $COND_OUT/conditions (run \`conditions\` first)" >&2; exit 1; }
+        G="${COUPLING_GPUS_PER_NODE:-4}"
+        CLONE="$(cd "$SCRIPT_DIR/../.." && pwd)"
+        TASKS="$COND_OUT/coupling_tasks.txt"
+        LOGS="$COND_OUT/coupling_logs"
+        mkdir -p "$LOGS"
+        if [ ! -f "$TASKS" ] || [ "${COUPLING_REGEN:-0}" = 1 ]; then
+            targs=( --bids "$BIDS" --out "$COND_OUT" --kinds coupling --cond-root "$COND_OUT/conditions"
+                    --halves ${COND_HALVES:-A} --write "$TASKS" )
+            [ "$#" -gt 0 ] && { printf '%s\n' "$@" > "$COND_OUT/coupling_subjects.txt"; targs+=( --subjects-file "$COND_OUT/coupling_subjects.txt" ); }
+            [ -n "${COND_SUBJECTS_FILE:-}" ] && [ "$#" -eq 0 ] && targs+=( --subjects-file "$COND_SUBJECTS_FILE" )
+            PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"
+            (cd "$CLONE" && "$PIXI" run --as-is python examples/article/gpu_fit.py tasks "${targs[@]}")
+        else
+            echo "[coupling] reusing $TASKS (COUPLING_REGEN=1 to rebuild it; subject args ignored)"
+        fi
+        NT=$(grep -cv '^\s*\(#\|$\)' "$TASKS" || true)
+        [ "$NT" -gt 0 ] || { echo "ERROR: no tasks in $TASKS" >&2; exit 1; }
+        NN=$(( (NT + G - 1) / G ))
+        [ "$NN" -le "$MAX_SUBMIT" ] || { echo "ERROR: $NN node jobs > MAX_SUBMIT=$MAX_SUBMIT -- pass a subject subset" >&2; exit 1; }
+        CPUS="${REPLICATE_NODE_CPUS:-$(( G * OPTIM_CPUS ))}"
+        MEM="${REPLICATE_NODE_MEM:-$(( G * ${OPTIM_MEM%G} ))G}"
+        TIME="${COUPLING_TIME:-03:00:00}"
+        QOS="${COND_QOS:-$BOOST_QOS}"
+        echo "[coupling] $NT subjects; $G per node -> $NN node jobs; per node: gpu x$G  ${CPUS}c  mem=$MEM  time=$TIME  qos=$QOS"
+        echo "[coupling] in: $COND_OUT/conditions  out: $COND_OUT/coupling  logs: $LOGS"
+        export WORKDIR REPO="$CLONE" OPTIM_TASKS_FILE="$TASKS" OPTIM_GPUS_PER_NODE="$G" OPTIM_PACK_LOGDIR="$LOGS"
+        cmd=( sbatch --account="$ACCT" --job-name=parrot-optim-coup
+              --partition="$BOOST_PART" --qos="$QOS" --gres=gpu:$G
+              --cpus-per-task="$CPUS" --time="$TIME" --mem="$MEM"
+              --array="0-$((NN - 1))${ARRAY_THROTTLE}" --export=ALL --parsable
+              --output="$LOGS/parrot-optim-coup-%A_%a.out"
+              --error="$LOGS/parrot-optim-coup-%A_%a.err"
+              "$SCRIPT_DIR/optim_tasks.sbatch" )
+        if [ "$DRYRUN" = 1 ]; then printf '%q ' "${cmd[@]}"; echo; head -n "$G" "$TASKS" | sed 's/^/    node 0: /'
+        else echo "[coupling] submitted: $("${cmd[@]}")  Watch: squeue --me -n parrot-optim-coup"; fi
+        ;;
+
     list)
         N=$(build_subjects)
         echo "$N subjects -> --array=0-$((N-1))${ARRAY_THROTTLE}  (file: $SUBJ_FILE)"
@@ -479,6 +526,12 @@ usage: submit_optim.sh <command>
                      node (COND_GPUS_PER_NODE). Knobs: COND_SUBJECTS_FILE,
                      COND_HALVES, COND_NUM_EPOCHS, COND_TIME, COND_QOS,
                      COND_REGEN=1. Rerun to resubmit only unfinished tasks
+  coupling [subj ...]
+                     coupling tests on the finished conditions fits (glued
+                     JR/WC model, per-loss gradients, alpha AEC; forward only,
+                     ~30-40 min/subject) into $COND_OUT/coupling, 4 per node
+                     (COUPLING_GPUS_PER_NODE). Knobs: COUPLING_TIME (3 h),
+                     COUPLING_REGEN=1, COND_SUBJECTS_FILE
   list              print the cohort array + resource matrix; submit nothing
 
   PARROT_DRYRUN=1 ...   print the sbatch command instead of submitting

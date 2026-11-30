@@ -42,11 +42,32 @@ exactly; only what the experiment changes is overridden.
       re-simulates the original seed to check it reproduces the saved
       ``simulation_results.npz``. Writes ``fresh_noise.json``.
 
+  coupling --cond-root <heldout_conditions/conditions> --subject <id>
+      Is the joint solution ONE coupled solution or two separable ones?
+      Forward only, no refit, on the training half of the held-out
+      condition fits (``--half``, default A), at the fits' own noise seed:
+        1. simulate the GLUED model -- JR (cortex) params of the eeg-only
+           fit + WC (subcortex) params of the bold-only fit, G from eeg-only
+           (``glued``) or bold-only (``glued-Gbold``) -- and save its EEG PSD
+           / BOLD / FC / FCD (joint, eeg-only, bold-only and init are not
+           re-simulated: their saved simulation_results.npz are used);
+        2. each loss's own gradient (optimizer coordinates) w.r.t. every
+           learnable param at init and at the three optima;
+        3. sensor alpha amplitude-envelope connectivity (plain + leakage-
+           orthogonalized; a statistic in neither loss) of a long
+           (``--aec-seconds``) EEG simulation of every set (the three fits,
+           init and both glued sets), plus a
+           leakage-only null (joint sources, per-node random circular lags).
+      Writes ``<out-root>/atlas-<n>/<subject>_coupling/coupling.{npz,json}``
+      for ``coupling_tests.py``. ~20-30 min on one GPU.
+
   tasks
       Print one command per job (subjects picked young/old balanced among
       working fits) for ``run_gpu_tasks.sh``. CPU only. ``--kinds
       conditions`` instead takes every base subject x 5 conditions x --halves
-      (default A only; building the SC template first if needed).
+      (default A only; building the SC template first if needed); ``--kinds
+      coupling --cond-root ...`` one ``coupling`` job per subject that has all
+      three of joint / eeg-only / bold-only.
 
     pixi run python examples/article/gpu_fit.py fit \\
         --base-run new_leadfields/1/atlas-100/010004_both_joint --variant eeg-only \\
@@ -117,13 +138,13 @@ def rebuild_with_seed(ctx, noise_seed: int):
                                diff_params_init=diff, static_params=static)
 
 
-def with_values(ctx, values: dict):
-    """``ctx.diff_params_init`` with every learnable leaf set to ``values``
-    (natural units) -- same in-place ``tree_at`` swap as
+def with_values(ctx, values: dict, diff=None):
+    """``ctx.diff_params_init`` (or ``diff``) with every learnable leaf set to
+    ``values`` (natural units), IN PLACE -- same ``tree_at`` swap as
     ``postfit_diagnostics_cli.py`` (keeps the bounded-parameter closures)."""
     import equinox as eqx
     import jax.numpy as jnp
-    diff = ctx.diff_params_init
+    diff = ctx.diff_params_init if diff is None else diff
     for lp in ctx.cfg.learnable_params:
         holder = diff["dynamics"] if lp.location == "dynamics" else diff["coupling"]["delayed"]
         orig = holder[lp.name]
@@ -191,6 +212,20 @@ def save_fit(ctx, result, out_dir: Path, dataset=None) -> None:
         | ({"best_epoch": float(result.best_epoch)} if label == "best" else {}), indent=2))
 
 
+def keep_eeg_half(dataset, half: int, block_chunks: int) -> None:
+    """Keep only the EEG chunks of one held-out half (alternating blocks of
+    ``block_chunks``) -- before ``build_context``, which averages them into
+    the target PSD."""
+    lab = holdout_blocks(len(dataset), block_chunks)
+    dataset._chunks = [c for c, h in zip(dataset._chunks, lab) if h == half]
+
+
+def keep_bold_trs(ctx, trs) -> None:
+    """Keep only the empirical BOLD TRs ``[start, stop)`` (the BOLD loss
+    targets are built from ``ctx.sc.empirical_bold`` when the loss is made)."""
+    ctx.sc.empirical_bold = ctx.sc.empirical_bold[trs[0]:trs[1]]
+
+
 def _out_dir(out_root: Path, cfg, name: str) -> Path:
     d = out_root / f"atlas-{cfg.atlas}" / f"{cfg.subject.subject}_{name}"
     d.mkdir(parents=True, exist_ok=True)
@@ -250,8 +285,7 @@ def cmd_fit(args) -> None:
     holdout = None
     if half:
         h_idx = 0 if half == "A" else 1
-        lab = holdout_blocks(len(dataset), args.block_chunks)
-        dataset._chunks = [c for c, h in zip(dataset._chunks, lab) if h == h_idx]
+        keep_eeg_half(dataset, h_idx, args.block_chunks)
         holdout = {"eeg_half": h_idx, "block_chunks": args.block_chunks, "n_train_chunks": len(dataset),
                    "variant": args.variant}
     ctx = pipeline.build_context(cfg, dataset)
@@ -259,7 +293,7 @@ def cmd_fit(args) -> None:
         T = int(ctx.sc.empirical_bold.shape[0])
         h = T // 2
         train_trs, test_trs = ([0, h], [h, T]) if holdout["eeg_half"] == 0 else ([h, T], [0, h])
-        ctx.sc.empirical_bold = ctx.sc.empirical_bold[train_trs[0]:train_trs[1]]
+        keep_bold_trs(ctx, train_trs)
         holdout |= {"bold_train_trs": train_trs, "bold_test_trs": test_trs, "base_run": str(args.base_run)}
         (out_dir / "holdout.json").write_text(json.dumps(holdout, indent=2))
 
@@ -422,6 +456,188 @@ def cmd_fresh_noise(args) -> None:
 
 
 # ---------------------------------------------------------------------------
+# coupling tests: glued model, per-loss gradients, alpha AEC (forward only)
+
+COUPLING_SOURCES = ("joint", "eeg-only", "bold-only")
+GRAD_POINTS = ("init", "joint", "eeg-only", "bold-only")
+GLUED_SETS = ("glued", "glued-Gbold")
+
+
+def condition_run(cond_root: Path, cond: str, half: str, sid: str, atlas: int | None):
+    """``<cond_root>/<cond>_half-<half>/atlas-<n>/<sid>_<cond>_half-<half>`` as a ``Run``."""
+    from _common import Run
+    base = cond_root / f"{cond}_half-{half}"
+    atlases = [base / f"atlas-{atlas}"] if atlas else sorted(base.glob("atlas-*"))
+    for a in atlases:
+        d = a / f"{sid}_{cond}_half-{half}"
+        if (d / "best_params.npz").exists() or (d / "optimized_params.npz").exists():
+            return Run(d, json.loads((d / "config.json").read_text()))
+    raise SystemExit(f"no finished {cond} half-{half} fit of {sid} under {base}")
+
+
+def glue(learnable_params, cortex: dict, subcortex: dict, coupling: dict) -> dict:
+    """One parameter set from two fits: the cortical (JR) params from
+    ``cortex``, the subcortical (WC) ones from ``subcortex``, G from
+    ``coupling``. Whole per-node vectors are taken: a JR param on a WC node
+    (and vice versa) has no effect on the dynamics."""
+    from params_report_cli import LIVE_ON
+    out = {}
+    for lp in learnable_params:
+        src = coupling if lp.location == "coupling" else cortex if LIVE_ON[lp.name] == "surface" else subcortex
+        out[lp.name] = np.asarray(src[lp.name], float)
+    return out
+
+
+def cmd_coupling(args) -> None:
+    """See ``coupling`` in the module docstring."""
+    _jax()
+    import equinox as eqx
+    import jax
+    import jax.numpy as jnp
+    from tvboptim.experimental.network_dynamics import prepare
+    from parrot_neuro.optimization import connectivity, data, pipeline, train
+    from parrot_neuro.optimization.forward import project_to_scalp
+    from _common import aec
+
+    runs = {c: condition_run(args.cond_root, c, args.half, args.subject, args.atlas) for c in COUPLING_SOURCES}
+    ref = runs["joint"]
+    ho = json.loads((ref.path / "holdout.json").read_text())
+    for c, r in runs.items():   # the three fits must share what the simulation depends on
+        h = json.loads((r.path / "holdout.json").read_text())
+        same = {k: (r.cfg.get(k), ref.cfg.get(k)) for k in ("noise_seed", "learnable_params", "atlas", "t1_bold",
+                                                             "base_sigma", "init_seed", "eeg_task", "fmri_task")}
+        same |= {k: (h[k], ho[k]) for k in ("eeg_half", "block_chunks", "bold_train_trs")}
+        bad = {k: v for k, v in same.items() if v[0] != v[1]}
+        if bad:
+            raise SystemExit(f"{c} differs from joint in {bad}")
+
+    out_dir = args.out_root / f"atlas-{ref.cfg['atlas']}" / f"{ref.sid}_coupling"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cfg = cfg_from_run(ref.path, args.bids, output_dir=out_dir)
+    dataset = data.load_subject_eeg(cfg.subject, cfg.eeg_task, cfg.chunk_length)
+    keep_eeg_half(dataset, ho["eeg_half"], ho["block_chunks"])
+    ctx = pipeline.build_context(cfg, dataset)
+    keep_bold_trs(ctx, ho["bold_train_trs"])
+    if not np.allclose(np.asarray(ctx.target_psd), ref.sim["eeg_psd_target"]):
+        raise SystemExit("rebuilt training-half EEG target != the joint fit's (local BIDS differs?)")
+    ch = dataset.channel_indices
+    lps = cfg.learnable_params
+    fs = 1000.0 / cfg.eeg_stride_ms
+    if not np.isclose(fs, dataset.sfreq):
+        raise SystemExit(f"simulated EEG at {fs} Hz but the recording is at {dataset.sfreq} Hz")
+
+    # -- the parameter sets
+    P = {c: r.params(args.params) for c, r in runs.items()}
+    P["init"] = ref.params("init")
+    sets = {"joint": P["joint"], "eeg-only": P["eeg-only"], "bold-only": P["bold-only"], "init": P["init"],
+            "glued": glue(lps, P["eeg-only"], P["bold-only"], P["eeg-only"]),
+            "glued-Gbold": glue(lps, P["eeg-only"], P["bold-only"], P["bold-only"])}
+    arrays = {"sets": np.array(list(sets)), "channel_indices": np.asarray(ch),
+              "mask_cortical": np.asarray(ctx.mask_cortical), "eeg_freqs": np.asarray(ctx.freqs)}
+    for s, vals in sets.items():
+        for k, v in vals.items():
+            arrays[f"{s}__param__{k}"] = np.asarray(v)
+    meta = {"subject": ref.sid, "half": args.half, "params": args.params, "holdout": ho,
+            "runs": {c: str(r.path) for c, r in runs.items()}, "noise_seed": cfg.noise_seed,
+            "joint_eeg_weight": cfg.joint_eeg_weight, "joint_bold_weight": cfg.joint_bold_weight}
+
+    eeg_loss_fn, bold_loss_fn = pipeline.make_loss_fns(ctx)
+    eeg_args = (ctx.target_psd, ch, ctx.leadfield, ctx.smoothing_blocks, ctx.dipole_labels)
+
+    @eqx.filter_jit
+    def eeg_vg(diff, static, *a):
+        return jax.value_and_grad(eeg_loss_fn)(diff, static, *a)
+
+    @eqx.filter_jit
+    def bold_vg(diff, static):
+        return jax.value_and_grad(bold_loss_fn)(diff, static)
+
+    # -- 1. forward simulation of the glued sets only, at the fit's own noise
+    #    seed (joint / eeg-only / bold-only / init are already simulated in
+    #    each fit's simulation_results.npz); held-out scoring is on the CPU
+    for s in GLUED_SETS:
+        sim = simulate(ctx, with_values(ctx, sets[s]), ch)
+        X = sim["bold"]
+        arrays[f"{s}__eeg_psd"] = sim["eeg_psd"]
+        arrays[f"{s}__bold"] = X
+        arrays[f"{s}__fc"], _ = connectivity.fc_matrices(X, ctx.sc.empirical_bold, cfg.tr_ms, skip_t=cfg.bold_skip_trs)
+        arrays[f"{s}__fcd"], _ = connectivity.fcd_matrices(X, ctx.sc.empirical_bold, cfg.tr_ms, cfg.dfc_window_trs,
+                                                           cfg.dfc_step_trs, skip_t=cfg.bold_skip_trs)
+        print(f"[coupling] {s}: simulated")
+
+    # -- 2. each loss's own gradient (unconstrained / optimizer coordinates)
+    #    at the start and at the three optima, on the training half
+    for pt in GRAD_POINTS:
+        diff = with_values(ctx, P[pt])
+        le, ge = eeg_vg(diff, ctx.static_params, *eeg_args)
+        lb, gb = bold_vg(diff, ctx.static_params)
+        arrays[f"grad__{pt}__loss_eeg"], arrays[f"grad__{pt}__loss_bold"] = float(le), float(lb)
+        for lp in lps:
+            arrays[f"grad__{pt}__eeg__{lp.name}"] = np.asarray(train._param_node(ge, lp).value)
+            arrays[f"grad__{pt}__bold__{lp.name}"] = np.asarray(train._param_node(gb, lp).value)
+        print(f"[coupling] gradients at {pt}: loss_eeg={float(le):.3e} loss_bold={float(lb):.4f}")
+
+    # -- 3. alpha AEC (in neither loss) from a long EEG simulation per set:
+    #    sources through the region-level gain matrix (exactly project_to_scalp,
+    #    which is linear), cut into held-out-block-length pieces like the data
+    n_nodes = int(ctx.sc.num_nodes)
+    gain = np.asarray(project_to_scalp(jnp.eye(n_nodes), ch, ctx.leadfield, ctx.smoothing_blocks, ctx.dipole_labels))
+    settle, stride = int(cfg.eeg_settle_ms / cfg.dt), int(cfg.eeg_stride_ms / cfg.dt)
+    n_steps = int(np.ceil((args.aec_seconds * 1000.0 + cfg.eeg_settle_ms) / cfg.dt))
+    if cfg.solver_block_size:
+        n_steps = int(np.ceil(n_steps / cfg.solver_block_size)) * cfg.solver_block_size
+    sim_long, long_params = prepare(ctx.network, ctx.solver, t0=cfg.t0, t1=cfg.t0 + n_steps * cfg.dt, dt=cfg.dt)
+    diff_long, static_long = train.learnable_partition(long_params, lps)
+    run_long = eqx.filter_jit(lambda d, s: sim_long(eqx.combine(d, s)).ys)
+    piece = int(round(args.aec_piece_s * fs)) if args.aec_piece_s else ho["block_chunks"] * cfg.chunk_length
+    mask = np.asarray(ctx.mask_cortical)[:, None]
+
+    def sensor_aec(src: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+        eeg = gain @ src
+        pcs = [eeg[:, i:i + piece] for i in range(0, eeg.shape[1] - piece + 1, piece)]
+        A, secs = aec(pcs, fs)
+        return A, aec(pcs, fs, orth=True)[0], secs
+
+    rng = np.random.default_rng(args.null_seed)
+    for s, vals in sets.items():
+        ys = np.asarray(run_long(with_values(ctx, vals, diff_long), static_long))
+        src = (ys[settle::stride, 1] - ys[settle::stride, 2]).T * mask       # (nodes, T) at fs
+        del ys
+        if not np.all(np.isfinite(src)):
+            print(f"[coupling] {s}: long simulation not finite -- AEC skipped")
+            continue
+        arrays[f"{s}__aec"], arrays[f"{s}__aec_orth"], secs = sensor_aec(src)
+        arrays[f"{s}__alpha_rel"] = _alpha_rel(gain @ src, fs)
+        if s == "joint":
+            # leakage-only null: each node's source circularly shifted by its
+            # own random lag -- same spectra, same head model, no coupling
+            T = src.shape[1]
+            nulls = []
+            for _ in range(args.n_null):
+                lag = rng.integers(int(5 * fs), T - int(5 * fs), size=n_nodes)
+                nulls.append(sensor_aec(np.stack([np.roll(x, k) for x, k in zip(src, lag)]))[:2])
+            arrays["null__aec"] = np.stack([a for a, _ in nulls])
+            arrays["null__aec_orth"] = np.stack([b for _, b in nulls])
+        meta["aec_seconds"] = secs
+        print(f"[coupling] {s}: alpha AEC over {secs:.0f} s of simulated EEG")
+    meta |= {"aec_fs": fs, "aec_piece_samples": piece, "n_null": args.n_null}
+
+    np.savez_compressed(out_dir / "coupling.npz", **arrays)
+    (out_dir / "coupling.json").write_text(json.dumps(meta, indent=2, default=float))
+    print(f"[coupling] done -> {out_dir}")
+
+
+def _alpha_rel(eeg: np.ndarray, fs: float) -> np.ndarray:
+    """Per-channel relative alpha power (8-13 / 1-30 Hz, Welch) -- a cheap
+    check that a set's long simulation has an alpha rhythm to correlate."""
+    from scipy.signal import welch
+    from _common import AEC_BAND
+    f, P = welch(eeg, fs=fs, nperseg=int(4 * fs), axis=-1)
+    a, tot = (f >= AEC_BAND[0]) & (f <= AEC_BAND[1]), (f >= 1) & (f <= 30)
+    return P[:, a].sum(1) / P[:, tot].sum(1)
+
+
+# ---------------------------------------------------------------------------
 # template connectome (CPU)
 
 def read_subject_ids(path: Path | None) -> list[str] | None:
@@ -494,6 +710,18 @@ def cmd_tasks(args) -> None:
                     for r in runs:
                         lines.append(f"{py} fit --base-run {r.path} --variant {cond} --half {half} "
                                      f"--out-root {args.out}/conditions/{cond}_half-{half} {common}{extra}")
+        elif kind == "coupling":
+            if not args.cond_root:
+                raise SystemExit("--kinds coupling needs --cond-root")
+            half = args.halves[0]
+            have = [{d.name.split("_")[0] for d in (args.cond_root / f"{c}_half-{half}").glob("atlas-*/*")
+                     if (d / "holdout.json").exists() and (d / "optimized_params.npz").exists()}
+                    for c in COUPLING_SOURCES]
+            sids = sorted(set.intersection(*have))
+            keep = set(read_subject_ids(args.subjects_file) or sids)
+            for sid in [s for s in sids if s in keep]:
+                lines.append(f"{py} coupling --cond-root {args.cond_root} --subject {sid} --half {half} "
+                             f"--out-root {args.out}/coupling --bids {args.bids}")
         elif kind in plan:
             n, variants = plan[kind]
             for r in pick_subjects(args.root, args.bids, n, args.seed, args.min_fc, args.max_eeg_loss):
@@ -559,6 +787,21 @@ def main() -> None:
     p.add_argument("--params", choices=("best", "final"), default="best")
     p.set_defaults(fn=cmd_fresh_noise)
 
+    p = sub.add_parser("coupling", help="glued model + per-loss gradients + alpha AEC of one subject (forward only)")
+    p.add_argument("--cond-root", type=Path, required=True, help="folder with <condition>_half-<H>/atlas-<n>/ fits")
+    p.add_argument("--subject", required=True)
+    p.add_argument("--half", default="A", choices=("A", "B"), help="the half the condition fits were trained on")
+    p.add_argument("--atlas", type=int, default=None)
+    p.add_argument("--bids", type=Path, default=DEFAULT_BIDS)
+    p.add_argument("--out-root", type=Path, required=True)
+    p.add_argument("--params", choices=("best", "final"), default="best", help="best = what the diagnostics simulate")
+    p.add_argument("--aec-seconds", type=float, default=120.0, help="simulated EEG for the alpha AEC")
+    p.add_argument("--aec-piece-s", type=float, default=None,
+                   help="AEC piece length (s); default: one held-out block (block_chunks x chunk_length)")
+    p.add_argument("--n-null", type=int, default=5, help="leakage-only null realizations (joint sources shifted)")
+    p.add_argument("--null-seed", type=int, default=0)
+    p.set_defaults(fn=cmd_coupling)
+
     p = sub.add_parser("sc-template", help="population-mean connectome for --variant template-sc (CPU)")
     p.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="base population (its subjects are averaged)")
     p.add_argument("--bids", type=Path, default=DEFAULT_BIDS)
@@ -572,12 +815,15 @@ def main() -> None:
     p.add_argument("--bids", type=Path, default=DEFAULT_BIDS)
     p.add_argument("--out", default="article_fits", help="out-root prefix of the generated commands")
     p.add_argument("--kinds", nargs="+", default=["single", "weights", "heldout", "recovery", "fresh-noise"],
-                   help="... | conditions (every base subject x --conditions x --halves)")
+                   help="... | conditions (every base subject x --conditions x --halves) | coupling "
+                        "(every subject with joint + eeg-only + bold-only fits under --cond-root)")
     p.add_argument("--conditions", nargs="+", default=CONDITIONS)
     p.add_argument("--halves", nargs="+", default=["A"], choices=("A", "B"),
                    help="conditions: halves to fit on (default A; B is held out for evaluation)")
     p.add_argument("--subjects-file", type=Path, default=None,
                    help="conditions: only these subjects (default: every base run under --root)")
+    p.add_argument("--cond-root", type=Path, default=None,
+                   help="coupling: the held-out condition fits (<cond-root>/<condition>_half-A/atlas-<n>/)")
     p.add_argument("--n-single", type=int, default=10)
     p.add_argument("--n-weights", type=int, default=5)
     p.add_argument("--weights", nargs="+", default=["1e4", "1e6"], help="1e5 = the base run itself")

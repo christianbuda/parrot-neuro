@@ -289,6 +289,91 @@ def holdout_blocks(n_chunks: int, block: int) -> np.ndarray:
     return (np.arange(n_chunks) // block) % 2
 
 
+def eeg_half_pieces(subj: Subject, task: str, chunk_length: int, block: int, half: int) -> list[np.ndarray]:
+    """The recording of one held-out half as contiguous (channels, samples)
+    pieces: runs of consecutive ``half`` chunks (``holdout_blocks`` labels,
+    the same global chunk order as ``eeg_chunks``) merged within a segment.
+    A block that crosses a segment boundary becomes two pieces -- there is no
+    continuity across the splice."""
+    z = subj.load.eeg(task)
+    pieces, k = [], 0
+    for key in sorted(z.files):
+        rec = z[key]
+        n = rec.shape[1] // chunk_length
+        lab = (np.arange(k, k + n) // block) % 2
+        k += n
+        start = None
+        for i in range(n + 1):
+            inside = i < n and lab[i] == half
+            if inside and start is None:
+                start = i
+            elif not inside and start is not None:
+                pieces.append(rec[:, start * chunk_length:i * chunk_length])
+                start = None
+    return pieces
+
+
+# ---------------------------------------------------------------------------
+# alpha amplitude-envelope connectivity (a statistic in neither loss)
+
+AEC_BAND = (8.0, 13.0)
+
+
+def aec(pieces: list[np.ndarray], fs: float, band=AEC_BAND, orth: bool = False, car: bool = True,
+        trim_s: float = 1.0, min_s: float = 10.0) -> tuple[np.ndarray, float]:
+    """Band-limited amplitude-envelope correlation (channels x channels) over
+    contiguous (channels, samples) ``pieces``, and the seconds it used.
+
+    Per piece: common average reference (``car``), zero-phase Butterworth
+    band-pass, Hilbert envelope, ``trim_s`` dropped at both ends (filter /
+    Hilbert edge effects); pieces shorter than ``min_s`` are skipped. Each
+    piece's envelopes are demeaned on their own and the correlation is pooled
+    over pieces (sums of products), so a level shift between pieces is not
+    read as coupling.
+
+    ``orth``: pairwise orthogonalized AEC (Hipp et al. 2012) -- the part of
+    j's analytic signal orthogonal to i's is removed before taking its
+    envelope, which discards zero-lag (volume-conduction / leakage) coupling;
+    symmetrized as the mean of both directions, diagonal set to 1.
+    """
+    from scipy.signal import butter, hilbert, sosfiltfilt
+    sos = butter(4, band, btype="band", fs=fs, output="sos")
+    trim = int(round(trim_s * fs))
+    n = pieces[0].shape[0]
+    xy, xx, yy = np.zeros((n, n)), np.zeros((n, n)), np.zeros((n, n))
+    used = 0
+    for x in pieces:
+        if x.shape[1] < min_s * fs:
+            continue
+        x = np.asarray(x, float)
+        x = x - x.mean(0, keepdims=True) if car else x
+        z = hilbert(sosfiltfilt(sos, x, axis=-1), axis=-1)[:, trim:-trim]
+        env = np.abs(z)
+        e = env - env.mean(1, keepdims=True)
+        if not orth:
+            xy += e @ e.T
+            s = (e ** 2).sum(1)
+            xx += s[:, None]
+            yy += s[None, :]
+        else:
+            u = np.conj(z / np.maximum(env, 1e-30))
+            for i in range(n):
+                yo = np.abs((z * u[i]).imag)       # every channel orthogonalized to channel i
+                yo -= yo.mean(1, keepdims=True)
+                xy[i] += yo @ e[i]
+                xx[i] += (e[i] ** 2).sum()
+                yy[i] += (yo ** 2).sum(1)
+        used += z.shape[1]
+    if not used:
+        raise ValueError(f"no piece >= {min_s} s")
+    with np.errstate(invalid="ignore", divide="ignore"):
+        A = xy / np.sqrt(xx * yy)
+    if orth:
+        A = 0.5 * (A + A.T)
+    np.fill_diagonal(A, 1.0)
+    return A, used / fs
+
+
 # ---------------------------------------------------------------------------
 # BOLD
 
