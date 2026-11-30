@@ -2,26 +2,32 @@
 """Stage published brain *templates* as a Parrot-ready BIDS dataset.
 
 Unlike the cohort stagers (``lemon.py``, ``hcp.py``) this one has no subject loop over a
-directory tree: it stages two fixed, hand-picked template heads as pseudo-subjects, so
+directory tree: it stages fixed, hand-picked template heads as pseudo-subjects, so
 Parrot can produce subject-independent reference / fallback forward models.
 
-  sub-MNI09b   ICBM152 2009b nonlinear asymmetric, 0.5 mm  (T1w + T2w + PDw)
-  sub-OMM1     Oxford-MM-1 v1, 1 mm                        (T1w + FLAIR, T1-only recon)
+  sub-MNI09b       ICBM152 2009b nonlinear asymmetric, 0.5 mm  (T1w + T2w + PDw)
+  sub-OMM1         Oxford-MM-1 v1, 1 mm                        (T1w + FLAIR, T1-only recon)
+  sub-MNI152NLin6  FSL MNI152 6th gen, 1 mm                    (T1w; FSL HCP1065 DTI tensor)
+  sub-HCP07        HCP average from Nicola, 0.7 mm             (T1w)
+  sub-LEMONyoung   LEMON-MM young (N=152), MMORF, 1 mm         (T1w + T2w; LEMON DTI tensor)
+  sub-LEMONold     LEMON-MM old (N=72), MMORF, 1 mm            (T1w + T2w; LEMON DTI tensor)
 
 A third candidate, the IIT Human Brain Atlas, was **dropped**: its ``IITmean_t1`` is
 skull-stripped (brain only), and charm / BEM / electrode placement / the leadfield all
-need an intact head, so it cannot yield a forward model.
+need an intact head, so it cannot yield a forward model. Its tensor lives on FSL's
+MNI152 grid, so it would pair with sub-MNI152NLin6; FSL's own HCP1065 tensor (same grid,
+1065 subjects) was preferred.
 
-Neither template ships raw DWI (OMM has only a *fitted* tensor; IIT's "HARDI" file is
-28 spherical-harmonic ODF coefficients), and there is no ``.bval``/``.bvec`` anywhere, so
-QSIPrep/QSIRecon cannot run for either. No ``dwi/`` folder is staged. Instead, OMM's WM
-anisotropy is obtained by **injecting its fitted tensor straight into the derivatives
+Neither template ships raw DWI (OMM and FSL HCP1065 have only *fitted* tensors; IIT's "HARDI"
+file is 28 spherical-harmonic ODF coefficients), and there is no ``.bval``/``.bvec``
+anywhere, so QSIPrep/QSIRecon cannot run. No ``dwi/`` folder is staged. Instead, WM
+anisotropy is obtained by **injecting the fitted tensor straight into the derivatives
 tree** at the path the orchestrator's ``anisotropy`` stage gates on -- see
-``inject_omm_tensor`` below. That stage is gated purely on the file existing (there is no
+``inject_tensor`` below. That stage is gated purely on the file existing (there is no
 ``HAS_DWI`` check), so writing it before launching is all that is needed.
 
-Copies here are **byte-faithful**: MNI's ``.nii`` is gzipped and OMM's ``.nii.gz`` copied
-verbatim, with no nibabel round-trip. The cohort stagers use ``common.clean_voxel_size``
+Copies here are **byte-faithful**: MNI's ``.nii``
+is gzipped and the ``.nii.gz`` files copied verbatim, with no nibabel round-trip. The cohort stagers use ``common.clean_voxel_size``
 to snap a float32 voxel-size artifact, but both templates already have exact voxel sizes
 (0.5 and 1.0), so cleaning would be a pure no-op on the geometry while needlessly
 rewriting MNI's int16 + ``scl_slope``/``scl_inter`` intensity scaling. ``assert_clean_
@@ -45,24 +51,35 @@ from scipy import ndimage
 
 from common import write_dataset_description, write_participants_tsv
 
-SRC_ROOT = Path("/src")  # dir holding mni_icbm152_nlin_asym_09b/ and Oxford-MM-1/
+SRC_ROOT = Path("/src")  # dir holding the *_DIR folders below
 DST_ROOT = Path("/dst")  # BIDS root; Parrot's derivatives/ is nested underneath
 
 MNI_DIR = "mni_icbm152_nlin_asym_09b"
 OMM_DIR = "Oxford-MM-1"
+FSL_DIR = "FSL_standard"      # copied from $FSLDIR/data/standard (FSL 6.0.6.5); not in the image
+HCP_DIR = "HCP_T1w_averaged"
+LEMON_DIR = "LEMON_templates/templates"  # in-house MMORF build, see LEMON_templates/README.md
 
 MNI_URL = "https://nist.mni.mcgill.ca/icbm-152-nonlinear-atlases-2009/"
 OMM_URL = "https://git.fmrib.ox.ac.uk/fsl/oxford-mm-templates"
+FSL_URL = "https://fsl.fmrib.ox.ac.uk/fsl/"
+HCP_DESCRIPTION = "HCP template from Nicola"  # unpublished lab average: no URL
+LEMON_COHORTS = {"young": 152, "old": 72}       # cohort -> number of subjects
 
-SUBJECTS = ["sub-MNI09b", "sub-OMM1"]
+SUBJECTS = ["sub-MNI09b", "sub-OMM1", "sub-MNI152NLin6", "sub-HCP07", "sub-LEMONyoung", "sub-LEMONold"]
 
 # Orchestrator override columns, IN POSITIONAL ORDER (parsed by position:
 # col4=skip-T2-registration, col5=no-neck, col6=mp2rage).
 OVERRIDE_COLS = ["skip_t2_registration", "no_neck", "mp2rage"]
-# Both templates bottom out at z = -72 mm, i.e. no usable neck coverage, so charm must
-# get --noneck. Neither T1 is an MP2RAGE UNI, so no MPRAGEise.
+# The published templates bottom out at z = -72 mm, i.e. no usable neck coverage, so charm
+# must get --noneck. No staged T1 is a raw MP2RAGE UNI (LEMON's is already MPRAGEised).
 DEFAULT_OVERRIDE = {"skip_t2_registration": False, "no_neck": True, "mp2rage": False}
-SUBJECT_OVERRIDES: dict[str, dict[str, bool]] = {}
+# LEMON tissue reaches the FOV floor at z = -109 mm, like the LEMON subjects (no_neck=false),
+# and its T2 template already shares the T1's voxel grid, so charm need not register it.
+SUBJECT_OVERRIDES: dict[str, dict[str, bool]] = {
+    f"sub-LEMON{c}": {**DEFAULT_OVERRIDE, "no_neck": False, "skip_t2_registration": True}
+    for c in LEMON_COHORTS
+}
 
 
 # =============================================================================
@@ -79,8 +96,9 @@ def assert_clean_geometry(path: Path) -> nib.Nifti1Image:
     FastSurfer will choke on.
     """
     img = nib.load(path)
-    zooms = np.asarray(img.header.get_zooms()[:3], dtype=float)
-    if not np.allclose(zooms, np.round(zooms, 4), atol=0, rtol=0):
+    # Compare in float32 (the header's type): 0.7 mm is stored as 0.69999999, which is exact.
+    zooms = np.asarray(img.header.get_zooms()[:3], dtype=np.float32)
+    if not np.array_equal(zooms, np.round(zooms, 4).astype(np.float32)):
         raise ValueError(f"{path.name}: voxel sizes {zooms} are not exact; needs cleaning")
     if zooms.max() > 1.0:
         raise ValueError(f"{path.name}: voxel size {zooms.max()} > 1.0 breaks FastSurfer conform")
@@ -103,11 +121,11 @@ def copy_nii(src: Path, dst: Path) -> None:
             shutil.copyfileobj(fh_in, fh_out, length=16 << 20)
 
 
-def write_sidecar(dst_nii: Path, source: Path, url: str, description: str) -> None:
+def write_sidecar(dst_nii: Path, source: Path, url: str | None, description: str) -> None:
     """Write the BIDS .json sidecar recording provenance for a staged volume."""
     meta = {
         "Sources": [str(source)],
-        "SourceDatasetURL": url,
+        **({"SourceDatasetURL": url} if url else {}),
         "Description": description,
         "GeneratedBy": [{"Name": "parrot stage.sh templates", "Description": __doc__.splitlines()[0]}],
     }
@@ -154,30 +172,83 @@ def stage_omm1() -> None:
                  out / f"{sub}_FLAIR.nii.gz", OMM_URL,
                  "Oxford-MM-1 whole-head T2-FLAIR template, 1 mm (archival; NOT a T2 -- FLAIR nulls CSF, which charm needs)")
 
-    # sourcedata: the fitted tensor we inject downstream + the shipped derived maps we
-    # validate the conversion against.
-    sd = DST_ROOT / "sourcedata" / "omm1_dti"
+    copy_dti_sourcedata(src, OMM_DTI, OMM_URL, "Oxford-MM-1", "sub-OMM1")
+
+
+def stage_mni152nlin6() -> None:
+    """FSL MNI152 6th-generation head + FSL's HCP1065 DTI tensor (same 1 mm grid)."""
+    sub, src, out = "sub-MNI152NLin6", SRC_ROOT / FSL_DIR, DST_ROOT / "sub-MNI152NLin6" / "anat"
+    print(f"\n=== staging {sub} (FSL MNI152 6th gen, 1 mm) ===")
+    stage_volume(src / "MNI152_T1_1mm.nii.gz", out / f"{sub}_T1w.nii.gz", FSL_URL,
+                 "FSL MNI152 6th-generation nonlinear T1 template (whole head), 1 mm")
+    copy_dti_sourcedata(src, HCP1065_DTI, FSL_URL, "FSL HCP1065", sub)
+
+
+def stage_hcp07() -> None:
+    """HCP T1w average, 0.7 mm (the copy with the empty space above the head cropped)."""
+    sub, src, out = "sub-HCP07", SRC_ROOT / HCP_DIR, DST_ROOT / "sub-HCP07" / "anat"
+    print(f"\n=== staging {sub} (HCP average, 0.7 mm) ===")
+    stage_volume(src / "HCP_07template0_cropped.nii.gz", out / f"{sub}_T1w.nii.gz", None,
+                 f"{HCP_DESCRIPTION}: T1w average, 0.7 mm")
+
+
+def stage_lemon(cohort: str) -> None:
+    """LEMON-MM template (in-house MMORF build from LEMON MP2RAGE + T2 + DTI).
+
+    T1w is the template's own MPRAGEised T1 (tuned at p85 for an averaged image), so
+    mp2rage stays false and ingest does not MPRAGEise it a second time.
+    """
+    sub, n = f"sub-LEMON{cohort}", LEMON_COHORTS[cohort]
+    name = f"LEMON-MM-{cohort}"
+    src, out = SRC_ROOT / LEMON_DIR / name, DST_ROOT / sub / "anat"
+    print(f"\n=== staging {sub} ({name}, N={n}, 1 mm) ===")
+    label = f"{name} template (MMORF, N={n} LEMON subjects, built in-house)"
+    stage_volume(src / f"{name}_T1_MPRAGEised.nii.gz", out / f"{sub}_T1w.nii.gz", None,
+                 f"{label}: MPRAGEised T1 (UNI x INV2 weight), 1 mm")
+    stage_volume(src / f"{name}_T2_head.nii.gz", out / f"{sub}_T2w.nii.gz", None,
+                 f"{label}: T2w whole head, 1 mm")
+    copy_dti_sourcedata(src, LEMON_DTI[cohort], "", label, sub)
+
+
+def copy_dti_sourcedata(src: Path, dti: dict, url: str, label: str, sub: str) -> None:
+    """Copy a template's fitted tensor + its shipped validation maps into sourcedata."""
+    sd = DST_ROOT / "sourcedata" / dti["dir"]
     sd.mkdir(parents=True, exist_ok=True)
-    for name in ("OMM-1_DTI_tensor.nii.gz", "OMM-1_DTI_FA.nii.gz", "OMM-1_DTI_L1.nii.gz",
-                 "OMM-1_DTI_L2.nii.gz", "OMM-1_DTI_L3.nii.gz", "OMM-1_DTI_V1.nii.gz",
-                 "OMM-1_DTI_mask_average.nii.gz"):
+    names = [dti[k] for k in ("tensor", "FA", "L1", "L2", "L3", "V1", "mask") if dti.get(k)]
+    for name in names:
         shutil.copyfile(src / name, sd / name)
     (sd / "README.md").write_text(
-        "# Oxford-MM-1 fitted DTI (sourcedata)\n\n"
-        f"Copied verbatim from `{src}` ({OMM_URL}).\n\n"
-        "`OMM-1_DTI_tensor.nii.gz` is a *fitted* tensor -- there is no raw DWI for this\n"
+        f"# {label} fitted DTI (sourcedata)\n\n"
+        f"Copied verbatim from `{src}`{f' ({url})' if url else ''}.\n\n"
+        f"`{dti['tensor']}` is a *fitted* tensor -- there is no raw DWI for this\n"
         "template, so QSIPrep/QSIRecon cannot run. It is converted (FSL -> MRtrix component\n"
         "order, image -> scanner-RAS frame) and injected into\n"
-        "`derivatives/dwitensor/sub-OMM1/` by `utils/staging/templates.py`, which is where the\n"
-        "orchestrator's `anisotropy` stage picks it up. The other files are the shipped\n"
-        "eigenvalue/eigenvector/FA maps, kept as validation references for that conversion.\n"
+        f"`derivatives/dwitensor/{sub}/` by `utils/staging/templates.py`, which is where the\n"
+        "orchestrator's `anisotropy` stage picks it up. The other files are shipped\n"
+        "references (brain mask, and eigenvalue/FA maps where available) for that conversion.\n"
     )
-    print(f"  sourcedata/omm1_dti/          <- tensor + FA/L1/L2/L3/V1/mask references")
+    print(f"  sourcedata/{dti['dir']}/  <- tensor + validation references")
 
 
 # =============================================================================
 # OMM DTI tensor -> injected derivatives/dwitensor
 # =============================================================================
+
+# File names of each template's fitted tensor and its shipped validation maps.
+# mask=None -> the brain mask is the tensor's nonzero voxels.
+OMM_DTI = {"dir": "omm1_dti", "tensor": "OMM-1_DTI_tensor.nii.gz", "FA": "OMM-1_DTI_FA.nii.gz",
+           "L1": "OMM-1_DTI_L1.nii.gz", "L2": "OMM-1_DTI_L2.nii.gz", "L3": "OMM-1_DTI_L3.nii.gz",
+           "V1": "OMM-1_DTI_V1.nii.gz", "mask": "OMM-1_DTI_mask_average.nii.gz", "fa_min": 0.35}
+HCP1065_DTI = {"dir": "mni152nlin6_hcp1065_dti", "tensor": "FSL_HCP1065_tensor_1mm.nii.gz",
+               "FA": "FSL_HCP1065_FA_1mm.nii.gz", "L1": "FSL_HCP1065_L1_1mm.nii.gz",
+               "L2": "FSL_HCP1065_L2_1mm.nii.gz", "L3": "FSL_HCP1065_L3_1mm.nii.gz",
+               "V1": "FSL_HCP1065_V1_1mm.nii.gz", "mask": None,
+               # averaging 1065 subjects caps FA at ~0.54, so 0.35 leaves too few WM voxels
+               "fa_min": 0.20}
+# No shipped eigenvalue/FA maps: order is checked by positive-definiteness, FA is recomputed.
+LEMON_DTI = {c: {"dir": f"lemon_{c}_dti", "tensor": f"LEMON-MM-{c}_DTI_head.nii.gz",
+                 "mask": f"LEMON-MM-{c}_DTI_brain_mask.nii.gz", "fa_min": 0.25}
+             for c in LEMON_COHORTS}
 
 # FSL stores the lower triangle in the order (xx, xy, xz, yy, yz, zz); the Parrot
 # consumer (containers/parrot_forward_solvers/dti_to_conductivity_tensors.py) wants
@@ -185,7 +256,6 @@ def stage_omm1() -> None:
 FSL_TO_MRTRIX = [0, 3, 5, 1, 2, 4]
 
 # --- structure-tensor frame test, tuning constants (see decide_tensor_frame) ---
-ST_FA_MIN = 0.35          # white-matter core only
 ST_ERODE_ITER = 3         # stay off the brain edge, where FA gradients are meaningless
 ST_GRAD_SIGMA = 1.5       # voxels; pre-smoothing before the FA gradient
 ST_TENSOR_SIGMA = 2.0     # voxels; the structure tensor's averaging window
@@ -225,18 +295,30 @@ def fa_from_mat(M: np.ndarray) -> np.ndarray:
     return np.divide(num, den, out=np.zeros_like(num), where=den > 0)
 
 
-def verify_component_order(d6_fsl: np.ndarray, src: Path) -> None:
+def verify_component_order(d6_fsl: np.ndarray, src: Path, dti: dict, mask: np.ndarray) -> None:
     """Assert the FSL->MRtrix reindex reproduces the shipped eigenvalue maps.
 
     Eigenvalues are invariant under the frame question below, so this isolates and
-    validates the *component order* on its own.
+    validates the *component order* on its own. Without shipped maps, fall back to
+    positive-definiteness: a wrong order puts off-diagonals on the diagonal, and almost
+    no voxel stays positive-definite (LEMON: 100% vs 0%).
     """
     d6 = fsl6_to_mrtrix6(d6_fsl)
     ev = np.linalg.eigvalsh(mrtrix6_to_mat(d6))  # ascending
+    if "L1" not in dti:
+        nz = mask & (np.abs(d6).sum(-1) > 0)
+        frac = float((ev[nz][:, 0] > 0).mean())
+        print(f"    no shipped eigenvalue maps; positive-definite fraction in mask = {frac:.4f}")
+        if frac < 0.95:
+            raise ValueError(f"only {frac:.1%} of voxels positive-definite; component order is wrong")
+        return
     for shipped_name, ours in (("L1", ev[..., 2]), ("L2", ev[..., 1]), ("L3", ev[..., 0])):
-        shipped = np.asarray(nib.load(src / f"OMM-1_DTI_{shipped_name}.nii.gz").dataobj, dtype=np.float64)
-        err = np.abs(shipped - ours).max()
-        print(f"    {shipped_name}: max|shipped - reordered| = {err:.3e}")
+        shipped = np.asarray(nib.load(src / dti[shipped_name]).dataobj, dtype=np.float64)
+        # FSL zeroes the shipped maps where the fit is non-positive (19 HCP1065 voxels);
+        # skip those -- the anisotropy consumer treats them as isotropic anyway.
+        keep = (shipped != 0) | (ours == 0)
+        err = np.abs(shipped - ours)[keep].max()
+        print(f"    {shipped_name}: max|shipped - reordered| = {err:.3e}  ({int((~keep).sum())} zeroed voxels skipped)")
         if err > 1e-8:
             raise ValueError(
                 f"FSL->MRtrix reindex {FSL_TO_MRTRIX} does not reproduce {shipped_name} "
@@ -244,11 +326,12 @@ def verify_component_order(d6_fsl: np.ndarray, src: Path) -> None:
             )
 
 
-def decide_tensor_frame(mats: np.ndarray, fa: np.ndarray, mask: np.ndarray, affine: np.ndarray) -> bool:
+def decide_tensor_frame(mats: np.ndarray, fa: np.ndarray, mask: np.ndarray, affine: np.ndarray,
+                        fa_min: float) -> bool:
     """Decide whether the tensor components need a frame change, and return True if so.
 
     FSL expresses tensor components in the **image** frame; the Parrot consumer reads
-    them in **scanner-RAS**. OMM's affine direction matrix is diag(-1, 1, 1), so if the
+    them in **scanner-RAS**. OMM's (and FSL MNI152's) affine direction matrix is diag(-1, 1, 1), so if the
     image-frame reading holds, the RAS tensor is ``R S R^T`` with ``R = diag(-1, 1, 1)``
     -- i.e. ``xy`` and ``xz`` flip sign.
 
@@ -286,7 +369,7 @@ def decide_tensor_frame(mats: np.ndarray, fa: np.ndarray, mask: np.ndarray, affi
 
     # 2. Candidate voxels: WM core, safely inside the brain (edge gradients are artefact).
     interior = ndimage.binary_erosion(mask, iterations=ST_ERODE_ITER)
-    cand = interior & (fa > ST_FA_MIN)
+    cand = interior & (fa > fa_min)  # white-matter core only
     idx = np.nonzero(cand)
     lam, vec = np.linalg.eigh(S[idx])          # ascending eigenvalues
     lam0, lam1, lam2 = lam[:, 2], lam[:, 1], lam[:, 0]   # largest -> smallest
@@ -339,38 +422,43 @@ def decide_tensor_frame(mats: np.ndarray, fa: np.ndarray, mask: np.ndarray, affi
     return flip
 
 
-def inject_omm_tensor() -> None:
-    """Convert OMM's fitted DTI tensor and write it where ``anisotropy`` looks for it.
+def inject_tensor(sub: str, dti: dict, url: str, label: str) -> None:
+    """Convert a template's fitted DTI tensor and write it where ``anisotropy`` looks for it.
 
-    Space is the easy half: the tensor shares its affine exactly with
-    ``OMM-1_T1_head.nii.gz``, which we stage byte-faithfully as the BIDS T1w, and which
-    ``ingest.py`` copies unchanged into ``raw/sub-OMM1/T1.nii.gz``. Mesh space *is* that
+    Space is the easy half: the tensor shares its affine exactly with the template T1,
+    which we stage byte-faithfully as the BIDS T1w, and which ``ingest.py`` copies
+    unchanged into ``raw/<sub>/T1.nii.gz``. Mesh space *is* that
     world space, so the spatial transform is the identity -- the same situation as the
     HCP path, which likewise writes ``space-T1`` directly. What is left is the two
     *component* conventions: order (``verify_component_order``) and frame
     (``decide_tensor_frame``).
     """
-    print("\n=== injecting sub-OMM1 DTI tensor into derivatives/dwitensor ===")
-    src = DST_ROOT / "sourcedata" / "omm1_dti"
-    t1 = DST_ROOT / "sub-OMM1" / "anat" / "sub-OMM1_T1w.nii.gz"
+    print(f"\n=== injecting {sub} DTI tensor into derivatives/dwitensor ===")
+    src = DST_ROOT / "sourcedata" / dti["dir"]
+    t1 = DST_ROOT / sub / "anat" / f"{sub}_T1w.nii.gz"
 
-    timg = nib.load(src / "OMM-1_DTI_tensor.nii.gz")
+    timg = nib.load(src / dti["tensor"])
     t1img = nib.load(t1)
     if not np.allclose(timg.affine, t1img.affine, atol=0, rtol=0):
-        raise ValueError("OMM tensor affine differs from the staged T1w affine; identity assumption broken")
+        raise ValueError(f"{sub} tensor affine differs from the staged T1w affine; identity assumption broken")
     if timg.shape != t1img.shape + (6,):
         raise ValueError(f"unexpected tensor shape {timg.shape} (expected {t1img.shape + (6,)})")
 
     d6_fsl = np.asarray(timg.dataobj, dtype=np.float64)
+    if dti["mask"]:
+        mask = np.asarray(nib.load(src / dti["mask"]).dataobj) > 0.5
+    else:
+        mask = np.abs(d6_fsl).sum(-1) > 0
     print("  component ORDER: assuming FSL (xx,xy,xz,yy,yz,zz) -> MRtrix via", FSL_TO_MRTRIX)
-    verify_component_order(d6_fsl, src)
+    verify_component_order(d6_fsl, src, dti, mask)
 
     d6 = fsl6_to_mrtrix6(d6_fsl)
     mats = mrtrix6_to_mat(d6)
 
-    fa = np.asarray(nib.load(src / "OMM-1_DTI_FA.nii.gz").dataobj, dtype=np.float64)
-    mask = np.asarray(nib.load(src / "OMM-1_DTI_mask_average.nii.gz").dataobj) > 0.5
-    if decide_tensor_frame(mats, fa, mask, timg.affine):
+    shipped_fa = "FA" in dti
+    fa = (np.asarray(nib.load(src / dti["FA"]).dataobj, dtype=np.float64) if shipped_fa
+          else fa_from_mat(mats))
+    if decide_tensor_frame(mats, fa, mask, timg.affine, dti["fa_min"]):
         # R S R^T with R = diag(-1, 1, 1): only the off-diagonals touching x change sign.
         d6[..., 3] *= -1.0   # xy
         d6[..., 4] *= -1.0   # xz
@@ -385,20 +473,23 @@ def inject_omm_tensor() -> None:
     print(f"  non-finite voxels zeroed: {int(bad.sum())}")
 
     # FA recomputed from what we are about to write must match the shipped map.
-    fa_ours = fa_from_mat(mats)
-    fa_err = float(np.abs(fa_ours - fa)[mask].max())
-    print(f"  max|FA(recomputed) - FA(shipped)| inside mask = {fa_err:.3e}")
-    if fa_err > 1e-5:
-        raise ValueError(f"recomputed FA disagrees with the shipped map (max err {fa_err:.3e})")
+    if shipped_fa:
+        fa_ours = fa_from_mat(mats)
+        keep = mask & (fa != 0)  # FSL zeroes FA at a few mask-edge voxels (9 in HCP1065)
+        fa_err = float(np.abs(fa_ours - fa)[keep].max())
+        print(f"  FA check skips {int((mask & (fa == 0)).sum())} voxels zeroed in the shipped map")
+        print(f"  max|FA(recomputed) - FA(shipped)| inside mask = {fa_err:.3e}")
+        if fa_err > 1e-5:
+            raise ValueError(f"recomputed FA disagrees with the shipped map (max err {fa_err:.3e})")
 
-    out = DST_ROOT / "derivatives" / "dwitensor" / "sub-OMM1"
+    out = DST_ROOT / "derivatives" / "dwitensor" / sub
     out.mkdir(parents=True, exist_ok=True)
-    dst = out / "sub-OMM1_space-T1_model-dti_tensor.nii.gz"
+    dst = out / f"{sub}_space-T1_model-dti_tensor.nii.gz"
     nib.save(nib.Nifti1Image(d6.astype(np.float32), timg.affine, timg.header), dst)
-    (out / "sub-OMM1_space-T1_model-dti_tensor.json").write_text(json.dumps({
-        "Sources": ["sourcedata/omm1_dti/OMM-1_DTI_tensor.nii.gz"],
-        "SourceDatasetURL": OMM_URL,
-        "Description": ("Oxford-MM-1 fitted DTI tensor, injected in place of a dwitensor-stage fit "
+    (out / f"{sub}_space-T1_model-dti_tensor.json").write_text(json.dumps({
+        "Sources": [f"sourcedata/{dti['dir']}/{dti['tensor']}"],
+        **({"SourceDatasetURL": url} if url else {}),
+        "Description": (f"{label} fitted DTI tensor, injected in place of a dwitensor-stage fit "
                         "(the template ships no raw DWI, so QSIPrep/QSIRecon cannot run). Converted "
                         "from FSL component order to MRtrix (xx,yy,zz,xy,xz,yz) and into the "
                         "scanner-RAS frame; spatial transform is the identity because the tensor "
@@ -410,15 +501,27 @@ def inject_omm_tensor() -> None:
 
 # =============================================================================
 
+STAGERS = {"sub-MNI09b": stage_mni09b, "sub-OMM1": stage_omm1,
+           "sub-MNI152NLin6": stage_mni152nlin6, "sub-HCP07": stage_hcp07,
+           **{f"sub-LEMON{c}": (lambda c=c: stage_lemon(c)) for c in LEMON_COHORTS}}
+TENSORS = {"sub-OMM1": (OMM_DTI, OMM_URL, "Oxford-MM-1"),
+           "sub-MNI152NLin6": (HCP1065_DTI, FSL_URL, "FSL HCP1065"),
+           **{f"sub-LEMON{c}": (LEMON_DTI[c], "", f"LEMON-MM-{c}") for c in LEMON_COHORTS}}
+
+
 def main() -> None:
-    if sys.argv[1:]:
-        print(f"[WARN] templates.py stages a fixed pair {SUBJECTS}; ignoring args {sys.argv[1:]}")
-    stage_mni09b()
-    stage_omm1()
+    # Optional subject args stage only those, so adding a template never rewrites the
+    # inputs (and injected tensors) of subjects that are already processed.
+    selected = sys.argv[1:] or SUBJECTS
+    unknown = set(selected) - set(SUBJECTS)
+    if unknown:
+        raise SystemExit(f"unknown subjects {sorted(unknown)}; choose from {SUBJECTS}")
+    for sub in selected:
+        STAGERS[sub]()
     write_dataset_description(
         DST_ROOT,
         "Brain templates (staged for Parrot)",
-        source_url=[MNI_URL, OMM_URL],
+        source_url=[MNI_URL, OMM_URL, FSL_URL],
     )
     write_participants_tsv(
         DST_ROOT,
@@ -429,7 +532,9 @@ def main() -> None:
     )
     # Last, so a failed frame test leaves a complete, usable BIDS dataset behind and only
     # blocks the (optional) anisotropy extra.
-    inject_omm_tensor()
+    for sub in selected:
+        if sub in TENSORS:
+            inject_tensor(sub, *TENSORS[sub])
     print("\nDone.")
 
 
