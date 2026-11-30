@@ -6,7 +6,7 @@ Compares, on the subjects present in every root:
   joint vs single modality (fig3_joint_vs_single, tables/joint_vs_single*.csv)
       the base joint fits (``--root``) against ``gpu_fit.py fit --variant
       eeg-only`` / ``bold-only`` fits, on BOTH modalities' agreement
-      (EEG spectral r, alpha topography r, alpha-peak error, FC r, FCD KS),
+      (EEG spectral r, EEG power topography r, FC r, FCD KS),
       plus how much each fit moved every parameter away from its start
       (a parameter a modality leaves free stays near the start) and how
       well single-modality parameters agree with the joint ones.
@@ -31,12 +31,12 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from _common import (C_ALT, C_FIT, C_INIT, C_SC, DEFAULT_BIDS, DEFAULT_ROOT, INK_2, NEUTRAL_C, Out, Subject,
+from _common import (C_ALT, C_BOLD, C_FIT, C_INIT, C_SC, DEFAULT_BIDS, DEFAULT_ROOT, INK_2, NEUTRAL_C, Out, Subject,
                      fit_metrics, load_runs, panel, plt, style, summary, wilcoxon)
 
-METRICS = [("spec_r", "EEG spectral r", 1), ("alpha_topo_r", "alpha topography r", 1),
-           ("apf_absdiff", "|alpha peak error| (Hz)", -1), ("fc_r", "FC r", 1), ("fcd_ks", "FCD KS distance", -1)]
-COLORS = {"joint": C_FIT, "eeg-only": C_INIT, "bold-only": C_SC}
+METRICS = [("spec_r", "EEG spectral r", 1), ("pow_topo_r", "EEG power topography r", 1),
+           ("fc_r", "FC r", 1), ("fcd_ks", "FCD KS distance", -1)]
+COLORS = {"joint": C_FIT, "eeg-only": C_ALT, "bold-only": C_BOLD}
 
 
 def runs_by_subject(root: Path, suffix: str | None) -> dict:
@@ -137,30 +137,46 @@ def main() -> None:
         }
 
         ms = [m for m in METRICS if m[0] in df]
-        fig, axs = plt.subplots(1, len(ms) + 1, figsize=(7.2, 2.6), constrained_layout=True,
-                                gridspec_kw={"width_ratios": [1] * len(ms) + [1.6]})
         names = list(variants)
-        for ax, (k, lab, _), letter in zip(axs, ms, "abcdef"):
+        ticks = [{"joint": "joint", "eeg-only": "EEG\nonly", "bold-only": "BOLD\nonly"}[n] for n in names]
+        fig = plt.figure(figsize=(7.2, 5.0), layout="constrained")
+        top, bottom = fig.subfigures(2, 1, height_ratios=[1, 1.05], hspace=0.06)
+        for ax, (k, lab, better), letter in zip(top.subplots(1, len(ms)), ms, "abcd"):
             W = df.pivot(index="subject", columns="variant", values=k)[names]
             for _, r in W.iterrows():
                 ax.plot(range(len(names)), r.values, color=NEUTRAL_C, lw=0.5, alpha=0.6)
             for j, n in enumerate(names):
                 ax.scatter(np.full(len(W), j), W[n], s=10, color=COLORS[n], lw=0, zorder=3)
-            ax.set_xticks(range(len(names)), [n.replace("-only", "\nonly") for n in names])
+                ax.plot([j - 0.25, j + 0.25], [W[n].median()] * 2, color=INK_2, lw=1.5, zorder=4)
+            ax.set_xticks(range(len(names)), ticks)
             ax.set_xlim(-0.5, len(names) - 0.5)
-            ax.set_title(lab)
+            ax.set_title(lab + ("" if better > 0 else "\n(lower = better)"), fontsize=8)
             panel(ax, letter)
-        ax = axs[-1]
+        ax_m, ax_a = bottom.subplots(1, 2, gridspec_kw={"width_ratios": [1.3, 1]})
         M = mv.groupby("variant").median(numeric_only=True).loc[names]
-        im = ax.imshow(M.to_numpy(), cmap="Blues", aspect="auto")
-        ax.set_xticks(range(M.shape[1]), M.columns)
-        ax.set_yticks(range(len(names)), names)
-        ax.grid(False)
+        im = ax_m.imshow(M.to_numpy(), cmap="Blues", aspect="auto", vmin=0)
+        ax_m.set_xticks(range(M.shape[1]), M.columns)
+        ax_m.set_yticks(range(len(names)), [t.replace("\n", " ") for t in ticks])
+        ax_m.grid(False)
         for (i, j), v in np.ndenumerate(M.to_numpy()):
-            ax.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=6,
-                    color="white" if v > np.nanmax(M.to_numpy()) * 0.6 else INK_2)
-        ax.set_title("median |fitted - start| / range")
-        panel(ax, "f")
+            ax_m.text(j, i, f"{v:.2f}", ha="center", va="center", fontsize=6.5,
+                      color="white" if v > np.nanmax(M.to_numpy()) * 0.6 else INK_2)
+        bottom.colorbar(im, ax=ax_m, location="bottom", shrink=0.7, pad=0.02,
+                        label="median |fitted - start| / range")
+        ax_m.set_title("how far each fit moved each parameter")
+        panel(ax_m, "e")
+        if "rho_vs_joint" in ag:
+            R = ag.groupby(["variant", "param"]).rho_vs_joint.median().unstack()
+            ps = [c for c in M.columns if c in R.columns and R[c].notna().any()]   # G: one value, no node rho
+            for k, n in enumerate([n for n in names if n in R.index]):
+                ax_a.scatter(np.arange(len(ps)) + (k - 0.5) * 0.25, R.loc[n, ps], s=24, color=COLORS[n],
+                             lw=0, label=n.replace("-only", " only").replace("eeg", "EEG").replace("bold", "BOLD"))
+            ax_a.axhline(0, color=INK_2, lw=0.8)
+            ax_a.set_xticks(range(len(ps)), ps)
+            ax_a.set_ylabel("Spearman rho (nodes)")
+            ax_a.legend(frameon=False, loc="lower left")
+        ax_a.set_title("single-modality params vs joint params")
+        panel(ax_a, "f")
         out.fig(fig, "fig3_joint_vs_single")
 
     # -- EEG-weight trade-off
@@ -174,7 +190,7 @@ def main() -> None:
                          for s in common if s in variants[name]]
         tw = pd.DataFrame(rows).sort_values("weight")
         out.table(tw, "weight_tradeoff")
-        num["weight_tradeoff"] = tw.groupby("label")[["spec_r", "alpha_topo_r", "fc_r", "fcd_ks"]].median().to_dict()
+        num["weight_tradeoff"] = tw.groupby("label")[["spec_r", "pow_topo_r", "fc_r", "fcd_ks"]].median().to_dict()
 
         fig, axs = plt.subplots(1, 2, figsize=(6.4, 2.8), constrained_layout=True)
         order = list(dict.fromkeys(tw.label))

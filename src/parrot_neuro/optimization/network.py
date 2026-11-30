@@ -68,6 +68,7 @@ def build_network(
     init_spread: float = 0.5,
     init_keep: Sequence[str] = (),
     shared_dynamics: bool = False,
+    fixed_dynamics: dict | None = None,
 ):
     """Build the JR-cortex/WC-subcortex network, wrapping each parameter
     named in ``learnable_params`` as a ``SigmoidBoundedParameter``.
@@ -115,7 +116,8 @@ def build_network(
     print(f"Building network with {num_nodes} nodes, {len(learnable_params)} learnable params, "
           f"base_sigma={base_sigma}, noise_seed={noise_seed}, solver_block_size={solver_block_size}, "
           f"init_seed={init_seed}" + ("" if init_seed is None else f" (spread {init_spread})"))
-    brain_model = HeterogeneousModel(mask_cortical=mask_cortical)
+    # fixed_dynamics: non-learnable DEFAULT_PARAMS overrides (e.g. tau_axon_JR)
+    brain_model = HeterogeneousModel(mask_cortical=mask_cortical, **(fixed_dynamics or {}))
 
     # Each stays a plain float (not learnable) unless a "coupling"
     # LearnableParam below wraps it as a SigmoidBoundedParameter.

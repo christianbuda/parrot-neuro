@@ -131,20 +131,22 @@ def fresh_noise(root: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 def fig_fresh_noise(fn: pd.DataFrame, out: Out) -> pd.DataFrame:
-    keys = [k for k in ("spec_r", "alpha_topo_r", "fc_r", "fcd_ks") if k in fn]
+    keys = [k for k in ("spec_r", "pow_topo_r", "alpha_topo_r", "fc_r", "fcd_ks") if k in fn]
     orig = fn[fn.original_seed].set_index("subject")
     new_fit = fn[~fn.original_seed & (fn.params == "fitted")].groupby("subject")[keys].mean()
     new_start = fn[~fn.original_seed & (fn.params == "start")].groupby("subject")[keys].mean()
     summ = pd.concat({"original_seed": orig[keys], "new_seeds_fitted": new_fit, "new_seeds_start": new_start}, axis=1)
-    fig, axs = plt.subplots(1, len(keys), figsize=(1.8 * len(keys), 2.6), constrained_layout=True, squeeze=False)
-    for ax, k, letter in zip(axs[0], keys, "abcd"):
+    fig, axs = plt.subplots(1, len(keys), figsize=(1.8 * len(keys), 2.6), layout="constrained", squeeze=False)
+    for ax, k, letter in zip(axs[0], keys, "abcde"):
         cols = [summ["original_seed"][k], summ["new_seeds_fitted"][k], summ["new_seeds_start"][k]]
         for a, b in zip(cols[0], cols[1]):
             ax.plot([0, 1], [a, b], color=NEUTRAL_C, lw=0.5)
         for j, (c, col) in enumerate(zip(cols, [C_FIT, C_FIT, C_INIT])):
             ax.scatter(np.full(len(c), j), c, s=10, color=col, lw=0, alpha=0.9 if j < 2 else 0.6, zorder=3)
         ax.set_xticks([0, 1, 2], ["fitted\nseed", "fitted\nnew seeds", "start\nnew seeds"])
-        ax.set_title(k)
+        ax.set_title({"spec_r": "EEG spectral r", "pow_topo_r": "EEG power topography r",
+                      "alpha_topo_r": "alpha topography r", "fc_r": "FC r", "fcd_ks": "FCD KS distance"}[k],
+                     fontsize=8)
         panel(ax, letter)
     out.fig(fig, "fig4_fresh_noise")
     return summ
@@ -210,27 +212,33 @@ def diagnostics(root: Path, bids: Path, out: Out) -> dict:
     bnd = pd.DataFrame(rows)
     out.table(bnd, "diag_at_bounds")
 
-    fig, axs = plt.subplots(1, 3, figsize=(7.2, 2.6), constrained_layout=True)
+    fig, axs = plt.subplots(1, 3, figsize=(7.2, 2.9), layout="constrained",
+                            gridspec_kw={"width_ratios": [0.8, 1.1, 1.1]})
+    fig.get_layout_engine().set(wspace=0.08)
     ax = axs[0]
-    ax.barh(trade.param, trade.rho_with_G, color=[C_FIT if v > 0 else C_INIT for v in trade.rho_with_G], height=0.6)
+    labels = [c.replace("mean ", "") for c in trade.param]
+    pos = np.arange(len(trade))[::-1]
+    ax.barh(pos, trade.rho_with_G, color=[C_FIT if v > 0 else C_INIT for v in trade.rho_with_G], height=0.6)
+    ax.set_yticks(pos, labels)
     ax.axvline(0, color=INK_2, lw=0.6)
-    ax.set_xlabel("Spearman rho with G (subjects)")
+    ax.set_xlabel("Spearman rho with G\n(node-mean param, subjects)")
     ax.set_title("trade-offs with G")
     panel(ax, "a")
     ax = axs[1]
-    ax.scatter(meta.G, S[:, 0], s=8, c=meta.log_eeg_psd_loss, cmap="viridis", lw=0)
+    sc = ax.scatter(meta.G, S[:, 0], s=8, c=meta.log_eeg_psd_loss, cmap="viridis", lw=0)
+    fig.colorbar(sc, ax=ax, shrink=0.8, label="log10 EEG loss")
     ax.set_xlabel("G")
     ax.set_ylabel("PC1 score")
-    ax.set_title(f"PC1 ({pcs.explained_variance_ratio_[0]:.0%}) vs G, colour = log EEG loss")
+    ax.set_title(f"PC1 ({pcs.explained_variance_ratio_[0]:.0%} of variance) vs G")
     panel(ax, "b")
     ax = axs[2]
-    piv = bnd.pivot(index="group", columns="param", values="frac_at_low").fillna(np.nan)
+    piv = bnd.pivot(index="group", columns="param", values="frac_at_low")
     im = ax.imshow(piv.to_numpy(), cmap="Blues", vmin=0, vmax=1, aspect="auto")
-    ax.set_xticks(range(piv.shape[1]), piv.columns)
+    ax.set_xticks(range(piv.shape[1]), piv.columns, rotation=45, ha="right", rotation_mode="anchor")
     ax.set_yticks(range(piv.shape[0]), piv.index, fontsize=6)
     ax.grid(False)
     fig.colorbar(im, ax=ax, shrink=0.8, label="fraction at lower bound")
-    ax.set_title("parameters at their lower bound")
+    ax.set_title("at the lower bound")
     panel(ax, "c")
     out.fig(fig, "fig4_diagnostics")
     return {"frozen_params": frozen, "G_tradeoffs": trade.set_index("param").rho_with_G.to_dict(),
@@ -273,7 +281,7 @@ def main() -> None:
             out.table(fn, "fresh_noise_rows")
             summ = fig_fresh_noise(fn, out)
             out.table(summ, "fresh_noise_summary", index=True)
-            keys = [k for k in ("spec_r", "alpha_topo_r", "fc_r", "fcd_ks") if k in fn]
+            keys = [k for k in ("spec_r", "pow_topo_r", "alpha_topo_r", "fc_r", "fcd_ks") if k in fn]
             num["fresh_noise"] = {
                 "n_subjects": int(fn.subject.nunique()), "n_seeds": int(fn[~fn.original_seed].seed.nunique()),
                 "reproduction_max_rel_diff": float(per.reproduction_max_rel_diff.max()),

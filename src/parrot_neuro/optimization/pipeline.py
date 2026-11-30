@@ -180,7 +180,7 @@ def build_context(cfg: config.BoldFitConfig, dataset=None) -> ExperimentContext:
         mask_cortical, sc.weights, sc.delays, sc.num_nodes,
         learnable_params=cfg.learnable_params, base_sigma=cfg.base_sigma, noise_seed=cfg.noise_seed,
         solver_block_size=cfg.solver_block_size, init_seed=cfg.init_seed, init_spread=cfg.init_spread,
-        init_keep=cfg.init_keep, shared_dynamics=cfg.shared_dynamics,
+        init_keep=cfg.init_keep, shared_dynamics=cfg.shared_dynamics, fixed_dynamics=cfg.fixed_dynamics,
     )
     simulators = build_simulators(
         network, solver, cfg.t0, cfg.dt, cfg.t1_eeg, cfg.t1_bold,

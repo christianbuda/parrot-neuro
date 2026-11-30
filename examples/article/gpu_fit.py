@@ -8,7 +8,7 @@ its ``config.json``, so all hyperparameters match the population fit
 exactly; only what the experiment changes is overridden.
 
   fit --variant joint | eeg-only | bold-only | shared | template-sc
-        | weight=<w> | half-A | half-B   [--half A|B]
+        | weight=<w> | tau-jr=<ms> | half-A | half-B   [--half A|B]
       Section 3 (joint vs single modality; EEG-weight trade-off) and
       section 2 held-out data. Single-modality fits use the alternating
       schedule restricted to one loss (bold-only steps BOLD every epoch);
@@ -103,7 +103,7 @@ def rebuild_with_seed(ctx, noise_seed: int):
         ctx.mask_cortical, ctx.sc.weights, ctx.sc.delays, ctx.sc.num_nodes,
         learnable_params=cfg.learnable_params, base_sigma=cfg.base_sigma, noise_seed=noise_seed,
         solver_block_size=cfg.solver_block_size, init_seed=cfg.init_seed, init_spread=cfg.init_spread,
-        init_keep=cfg.init_keep, shared_dynamics=cfg.shared_dynamics,
+        init_keep=cfg.init_keep, shared_dynamics=cfg.shared_dynamics, fixed_dynamics=cfg.fixed_dynamics,
     )
     sims = build_simulators(
         network, solver, cfg.t0, cfg.dt, cfg.t1_eeg, cfg.t1_bold, cfg.tr_ms, cfg.bold_downsample_ms,
@@ -220,6 +220,9 @@ def cmd_fit(args) -> None:
     from parrot_neuro.optimization import data, pipeline
     if args.variant.startswith("weight="):
         over, name = {"joint_eeg_weight": float(args.variant.split("=", 1)[1])}, f"both_joint_w{args.variant.split('=', 1)[1]}"
+    elif args.variant.startswith("tau-jr="):  # base config, JR axonal low-pass tau (ms) changed
+        tau = args.variant.split("=", 1)[1]
+        over, name = {"fixed_dynamics": {"tau_axon_JR": float(tau)}}, f"both_joint_taujr{tau}"
     elif args.variant in VARIANTS:
         over, name = dict(VARIANTS[args.variant]), args.variant
     else:
@@ -530,7 +533,7 @@ def main() -> None:
     p = sub.add_parser("fit")
     base(p)
     p.add_argument("--variant", required=True,
-                   help="joint | eeg-only | bold-only | shared | template-sc | weight=<w> | half-A | half-B")
+                   help="joint | eeg-only | bold-only | shared | template-sc | weight=<w> | tau-jr=<ms> | half-A | half-B")
     p.add_argument("--half", choices=("A", "B"), default=None,
                    help="fit on this half only (EEG: alternating --block-chunks blocks; BOLD: first/second "
                         "half of the run); the other half is held out. Writes holdout.json")

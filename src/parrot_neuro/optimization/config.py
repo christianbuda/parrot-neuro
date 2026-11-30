@@ -270,6 +270,11 @@ class BoldFitConfig:
     # the defaults, 7 dynamics scalars + G = 8 free parameters per subject.
     shared_dynamics: bool = False
 
+    # Non-learnable HeterogeneousModel.DEFAULT_PARAMS overrides, applied to
+    # every node (e.g. {"tau_axon_JR": 1.0} for a pass-through JR axonal
+    # projection). Empty = the model defaults. Must not name a learnable param.
+    fixed_dynamics: dict = dataclasses.field(default_factory=dict)
+
     # Template connectome (null model for the subject's own SC). None =
     # the subject's own SC (default). A path = an .npz written by
     # connectivity.build_sc_template (population-mean weights/distances on
@@ -388,6 +393,9 @@ class BoldFitConfig:
     bold_psd_noverlap_trs: int = 16
 
     def __post_init__(self):
+        clash = set(self.fixed_dynamics) & {lp.name for lp in self.learnable_params}
+        if clash:
+            raise ValueError(f"fixed_dynamics overrides learnable params {sorted(clash)}")
         if self.optimize not in ("eeg", "bold", "both"):
             raise ValueError(f"optimize must be 'eeg', 'bold', or 'both', got {self.optimize!r}")
         if self.optimizer not in ("adam", "lbfgs"):

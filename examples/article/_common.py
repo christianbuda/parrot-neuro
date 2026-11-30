@@ -36,7 +36,19 @@ DEFAULT_BIDS = Path("/srv/nfs-data/sisko/christian/parrot_LEMON")
 
 # reference palette (dataviz skill, references/palette.md): categorical slots
 # in fixed order, the same young/old pair and ramps as the population report
-C_FIT, C_INIT, C_SC, C_ALT = "#2a78d6", "#eb6834", "#1baf7a", "#6250d6"
+# one colour per ROLE in every article figure:
+#   C_FIT  blue    joint / fitted model        C_ALT   purple  EEG-only fit
+#   C_BOLD green   BOLD-only fit               NEUTRAL grey    empirical references
+#   C_INIT orange  start / unfitted model      C_SC    yellow  structural connectome (SC-FC, own SC)
+#   C_TMPL magenta template conditions (template SC, template leadfield)
+C_FIT, C_INIT, C_ALT = "#2a78d6", "#eb6834", "#6250d6"
+C_BOLD, C_SC, C_TMPL = "#1baf7a", "#eda100", "#e87ba4"
+# template leadfield (a head-model manipulation, not the template-SC one) and the
+# "combined" single-modality block of the age analysis: outside the param palette
+C_TLF, C_COMB = "#00838a", "#8c5a2b"
+# one name per reference
+SPLIT_HALF = "split-half reference"
+POPULATION = "population reference"
 YOUNG_C, OLD_C, NEUTRAL_C = "#2a78d6", "#eb6834", "#a9b3ac"
 INK, INK_2 = "#0b0b0b", "#52514e"
 
@@ -80,6 +92,11 @@ class Run:
         f = self.path / name
         if which == "best" and not f.exists():
             f = self.path / "optimized_params.npz"
+        if which == "init" and not f.exists():
+            # older fits did not save their start: the homogeneous config init
+            fit = self.params("final")
+            return {lp["name"]: np.full(fit[lp["name"]].shape, float(lp["init"])) for lp in self.cfg["learnable_params"]
+                    if lp["name"] in fit}
         z = np.load(f)
         return {lp["name"]: np.asarray(z[lp["name"]], float) for lp in self.cfg["learnable_params"]
                 if lp["name"] in z.files}
@@ -138,9 +155,11 @@ def _band(freqs, lo, hi):
 
 
 def aperiodic_fit(freqs: np.ndarray, P: np.ndarray, band=APERIODIC_BAND, exclude=APF_BAND):
-    """Line in log-log space over ``band`` minus ``exclude`` -> (exponent,
-    intercept) per row; exponent > 0 = steeper 1/f."""
-    m = _band(freqs, *band) & ~_band(freqs, *exclude) & (freqs > 0)
+    """Line in log-log space over ``band`` minus ``exclude`` (None = keep
+    the whole band) -> (exponent, intercept) per row; exponent > 0 = steeper 1/f."""
+    m = _band(freqs, *band) & (freqs > 0)
+    if exclude is not None:
+        m &= ~_band(freqs, *exclude)
     lf = np.log10(freqs[m])
     lp = np.log10(np.atleast_2d(P)[:, m])
     A = np.column_stack([lf, np.ones_like(lf)])
@@ -163,6 +182,13 @@ def alpha_peak(freqs: np.ndarray, P: np.ndarray, fit_band=(1.0, 15.0)) -> np.nda
         return (w * freqs[m]).sum(1) / w.sum(1)
 
 
+def band_power_topo(P: np.ndarray, freqs: np.ndarray, fmin: float = 1.0, fmax: float = 15.0) -> np.ndarray:
+    """Per-channel [fmin, fmax] power of the smoothed PSD over its channel
+    mean (1 = average channel) -- the scalp distribution the loss sees."""
+    p = smooth(P)[:, _band(freqs, fmin, fmax)].sum(1)
+    return p / p.mean()
+
+
 def eeg_metrics(sim: np.ndarray, emp: np.ndarray, freqs: np.ndarray, names: list[str],
                 fmin: float = 1.0, fmax: float = 15.0) -> dict:
     """Interpretable sim-vs-empirical EEG agreement for one subject
@@ -174,6 +200,9 @@ def eeg_metrics(sim: np.ndarray, emp: np.ndarray, freqs: np.ndarray, names: list
     - ``apf_sim``/``apf_emp``: alpha peak frequency on the posterior ROI mean
     - ``alpha_topo_r``: Pearson r across channels of relative alpha power
       (alpha / [fmin, fmax] power, per channel)
+    - ``pow_topo_r``: Pearson r across channels of [fmin, fmax] power
+      (``band_power_topo``; the chunks share one std per chunk, so the
+      across-channel distribution survives the normalization)
     - ``exp_sim``/``exp_emp``: aperiodic exponent (2-40 Hz, alpha excluded);
       above ``fmax`` the model was never fitted, so the simulated one is a
       prediction
@@ -192,6 +221,8 @@ def eeg_metrics(sim: np.ndarray, emp: np.ndarray, freqs: np.ndarray, names: list
         "apf_sim": float(alpha_peak(freqs, S[roi].mean(0), (fmin, fmax))[0]),
         "apf_emp": float(alpha_peak(freqs, E[roi].mean(0), (fmin, fmax))[0]),
         "alpha_topo_r": float(stats.pearsonr(rel(S), rel(E))[0]),
+        "pow_topo_r": float(stats.pearsonr(band_power_topo(sim, freqs, fmin, fmax),
+                                           band_power_topo(emp, freqs, fmin, fmax))[0]),
         "exp_sim": float(aperiodic_fit(freqs, S[roi].mean(0))[0][0]),
         "exp_emp": float(aperiodic_fit(freqs, E[roi].mean(0))[0][0]),
     }
@@ -209,8 +240,8 @@ def fit_metrics(run: "Run", subj: Subject) -> dict:
     z = run.sim
     m = eeg_metrics(z["eeg_psd_sim"], z["eeg_psd_target"], z["eeg_freqs"], channel_names(run, subj),
                     run.cfg["fmin"], run.cfg["fmax"])
-    out = {"subject": run.sid, "spec_r": m["spec_r"], "alpha_topo_r": m["alpha_topo_r"],
-           "apf_absdiff": abs(m["apf_sim"] - m["apf_emp"]), "fc_r": fc_r(z["fc_sim"], z["fc_emp"])}
+    out = {"subject": run.sid, "spec_r": m["spec_r"], "pow_topo_r": m["pow_topo_r"],
+           "fc_r": fc_r(z["fc_sim"], z["fc_emp"])}
     if "fcd_sim" in z.files:
         out["fcd_ks"] = fcd_ks(z["fcd_sim"], z["fcd_emp"], int(run.cfg.get("dfc_kmin", 1)))
     out.update({k: v for k, v in run.losses.items()})
@@ -397,8 +428,13 @@ def style() -> None:
         "axes.labelcolor": INK, "xtick.color": INK_2, "ytick.color": INK_2, "text.color": INK,
         "axes.grid": True, "grid.color": "#e6e5e0", "grid.linewidth": 0.6, "axes.axisbelow": True,
         "lines.linewidth": 1.5, "figure.dpi": 120, "pdf.fonttype": 42,
+        "xtick.labelsize": 7, "ytick.labelsize": 7,
     })
 
 
 def panel(ax, letter: str) -> None:
-    ax.text(-0.12, 1.06, letter, transform=ax.transAxes, fontsize=11, fontweight="bold", va="bottom")
+    """Panel letter above-left of the axes, a fixed offset in points (not an
+    axes fraction), so it clears the y label and a centred title whatever
+    the panel's width."""
+    ax.annotate(letter, xy=(0, 1), xycoords="axes fraction", xytext=(-30, 8), textcoords="offset points",
+                fontsize=11, fontweight="bold", va="bottom", ha="left", annotation_clip=False)

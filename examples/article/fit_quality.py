@@ -5,11 +5,12 @@ From one population of fits (default ``new_leadfields/1/atlas-100``) and
 the BIDS derivatives, writes into ``--out``:
 
   EEG, example subject (fig2_eeg_example)
-      empirical vs simulated PSD at a few channels + relative-alpha
-      topography side by side.
+      empirical vs simulated PSD (linear) at a few channels + the scalp
+      topography of fitted-band power side by side.
   EEG, across subjects (fig2_eeg_population, tables/fit_quality_subjects.csv)
-      per-channel spectral correlation, simulated vs empirical alpha peak
-      frequency, alpha-topography correlation -- instead of the raw loss.
+      per-channel spectral correlation and fitted-band power-topography
+      correlation -- instead of the raw loss. (No alpha peak: built for
+      eyes-open data, where the alpha peak is weak.)
   BOLD (fig2_bold)
       empirical vs simulated FC (example), FCD histograms overlaid,
       fc_corr distribution.
@@ -19,8 +20,14 @@ the BIDS derivatives, writes into ``--out``:
       PSD between two halves of the chunks -- and, because the simulated
       PSD is ONE 2-s realization, between one empirical chunk and the rest.
   Subject specificity (fig2_specificity)
-      subject i's fitted model vs subject j's data, for EEG spectra and FC;
-      identification accuracy, differential identifiability, permutation p.
+      subject i's fitted model vs subject j's data, for EEG spectra and FC,
+      plus subject i's SC vs subject j's FC (the baseline: how much of the
+      FC specificity the connectome alone already carries); identification
+      accuracy, differential identifiability, permutation p.
+  Main figure (fig2_fit_quality)
+      the four above merged: a example EEG, b example FC + FCD, c EEG
+      metrics across subjects, d FC r vs start / SC-FC / half-vs-half and
+      the leave-one-subject-out population reference (others' mean FC).
   Held-out data (fig2_heldout, only with ``--heldout-root``)
       fits made on half the EEG chunks / half the BOLD run
       (``gpu_fit.py variant --variant half-A``) scored on the other half.
@@ -41,8 +48,9 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from _common import (C_ALT, C_FIT, C_INIT, C_SC, DEFAULT_BIDS, DEFAULT_ROOT, INK_2, NEUTRAL_C, OLD_C, YOUNG_C,
-                     Out, Subject, bandpass_bold, channel_names, eeg_chunks, eeg_metrics, fc, fc_r, fcd_ks,
+from _common import (C_ALT, C_FIT, C_INIT, C_SC, DEFAULT_BIDS, DEFAULT_ROOT, INK_2, NEUTRAL_C, POPULATION,
+                     SPLIT_HALF, _band,
+                     Out, Subject, band_power_topo, bandpass_bold, channel_names, eeg_chunks, eeg_metrics, fc, fc_r, fcd_ks,
                      holdout_blocks, load_runs, mean_fd, panel, participants, plt, psd, smooth,
                      spectral_similarity, style, summary, to_conn, upper, wilcoxon)
 
@@ -71,17 +79,14 @@ def subject_row(run, subj, args, rng) -> tuple[dict, dict]:
     row["n_chunks"] = len(chunks)
     half = holdout_blocks(len(chunks), args.block_chunks)
     m = eeg_metrics(P[half == 0].mean(0), P[half == 1].mean(0), freqs, names, fmin, fmax)
-    row.update({"ceil_half_spec_r": m["spec_r"], "ceil_half_alpha_topo_r": m["alpha_topo_r"],
-                "ceil_half_apf_absdiff": abs(m["apf_sim"] - m["apf_emp"])})
+    row.update({"ceil_half_spec_r": m["spec_r"], "ceil_half_pow_topo_r": m["pow_topo_r"]})
     picks = rng.choice(len(chunks), size=min(args.n_single_chunks, len(chunks)), replace=False)
     single = []
     for i in picks:
         rest = np.delete(P, i, axis=0).mean(0)
         single.append(eeg_metrics(P[i], rest, freqs, names, fmin, fmax))
     single = pd.DataFrame(single)
-    row.update({"ceil_chunk_spec_r": single.spec_r.median(),
-                "ceil_chunk_alpha_topo_r": single.alpha_topo_r.median(),
-                "ceil_chunk_apf_absdiff": (single.apf_sim - single.apf_emp).abs().median()})
+    row.update({"ceil_chunk_spec_r": single.spec_r.median(), "ceil_chunk_pow_topo_r": single.pow_topo_r.median()})
 
     # -- BOLD
     skip = int(z["bold_skip_trs"])
@@ -102,10 +107,12 @@ def subject_row(run, subj, args, rng) -> tuple[dict, dict]:
     nz = w > 0
     row["sc_fc_r_log"] = float(np.corrcoef(np.log10(w[nz]), f[nz])[0, 1])
     row["sc_fc_r_best"] = max(row["sc_fc_r"], row["sc_fc_r_log"])
+    row["sc_fc_rho"] = float(stats.spearmanr(w, f)[0])
     row["mean_fd"] = mean_fd(subj, cfg["fmri_task"])
 
     arrays = {"names": names, "freqs": freqs, "psd_sim": z["eeg_psd_sim"], "psd_emp": z["eeg_psd_target"],
-              "to_conn": to_conn(subj, cfg), "fc_sim": z["fc_sim"], "fc_emp": z["fc_emp"]}
+              "to_conn": to_conn(subj, cfg), "fc_sim": z["fc_sim"], "fc_emp": z["fc_emp"],
+              "sc": np.asarray(W)}
     return row, arrays
 
 
@@ -144,17 +151,70 @@ def eeg_specificity(arrs: list[dict], fmin: float, fmax: float) -> np.ndarray:
     return S
 
 
-def fc_specificity(arrs: list[dict]) -> tuple[np.ndarray, int]:
-    """FC similarity on the connectome nodes every subject kept."""
+def fc_specificity(arrs: list[dict]) -> tuple[np.ndarray, np.ndarray, int]:
+    """FC similarity on the connectome nodes every subject kept: model FC of
+    subject i vs empirical FC of subject j (Pearson), and the baseline SC of
+    subject i vs empirical FC of subject j (Spearman: scale-free, so no
+    linear-vs-log choice for the heavy-tailed, zero-filled weights)."""
     common = sorted(set.intersection(*(set(a["to_conn"].tolist()) for a in arrs)))
 
-    def vec(a, key):
+    def vec(a, key, rank=False):
         pos = [int(np.where(a["to_conn"] == c)[0][0]) for c in common]
         v = upper(a[key][np.ix_(pos, pos)])
+        v = stats.rankdata(v) if rank else v
         return (v - v.mean()) / v.std()
     Vs = np.stack([vec(a, "fc_sim") for a in arrs])
     Ve = np.stack([vec(a, "fc_emp") for a in arrs])
-    return Vs @ Ve.T / Vs.shape[1], len(common)
+    Vsc = np.stack([vec(a, "sc", rank=True) for a in arrs])
+    Ve_r = np.stack([vec(a, "fc_emp", rank=True) for a in arrs])
+    return Vs @ Ve.T / Vs.shape[1], Vsc @ Ve_r.T / Vsc.shape[1], len(common)
+
+
+def group_fc_reference(arrs: list[dict]) -> np.ndarray:
+    """Leave-one-subject-out population reference, in-sample: the mean
+    empirical FC of the OTHER subjects (on subject j's own nodes, connectome
+    axis, nan-mean) correlated with subject j's empirical FC. What a generic,
+    non-personalised prediction scores."""
+    n_conn = 1 + max(int(a["to_conn"].max()) for a in arrs)
+    FC = np.full((len(arrs), n_conn, n_conn), np.nan)
+    for k, a in enumerate(arrs):
+        t = a["to_conn"]
+        FC[k][np.ix_(t, t)] = a["fc_emp"]
+    tot = np.nansum(FC, axis=0)
+    cnt = np.sum(np.isfinite(FC), axis=0)
+    out = np.empty(len(arrs))
+    for j, a in enumerate(arrs):
+        t = a["to_conn"]
+        own = np.nan_to_num(FC[j][np.ix_(t, t)])
+        c = cnt[np.ix_(t, t)] - 1
+        with np.errstate(invalid="ignore", divide="ignore"):
+            grp = (tot[np.ix_(t, t)] - own) / c
+        out[j] = fc_r(grp, a["fc_emp"])
+    return out
+
+
+def group_eeg_reference(arrs: list[dict], fmin: float, fmax: float) -> pd.DataFrame:
+    """In-sample leave-one-subject-out EEG reference: per channel, the mean
+    empirical PSD of the OTHER subjects (each scaled to unit mean
+    fitted-band power, so no subject dominates), scored against subject j's
+    empirical PSD with the model metrics (as heldout_conditions.group_reference)."""
+    freqs = arrs[0]["freqs"]
+    assert all(np.array_equal(a["freqs"], freqs) for a in arrs), "frequency grids differ"
+    chans = sorted(set().union(*(a["names"] for a in arrs)))
+    ci = {c: k for k, c in enumerate(chans)}
+    b = _band(freqs, fmin, fmax)
+    P = np.full((len(arrs), len(chans), len(freqs)), np.nan)
+    for k, a in enumerate(arrs):
+        P[k, [ci[c] for c in a["names"]]] = a["psd_emp"] / a["psd_emp"][:, b].mean()
+    tot, cnt = np.nansum(P, axis=0), np.sum(np.isfinite(P), axis=0)
+    rows = []
+    for k, a in enumerate(arrs):
+        idx = [ci[c] for c in a["names"]]
+        own = P[k, idx]
+        G = (tot[idx] - own) / (cnt[idx] - 1)
+        m = eeg_metrics(G, a["psd_emp"], freqs, a["names"], fmin, fmax)
+        rows.append({"spec_r_group": m["spec_r"], "pow_topo_r_group": m["pow_topo_r"]})
+    return pd.DataFrame(rows)
 
 
 # ---------------------------------------------------------------------------
@@ -188,10 +248,8 @@ def heldout(root: Path, bids: Path, base: pd.DataFrame) -> pd.DataFrame:
         rows.append({
             "subject": run.sid, "half": ho["eeg_half"],
             "spec_r_train": m_in["spec_r"], "spec_r_test": m_out["spec_r"], "spec_r_ceil": m_ceil["spec_r"],
-            "alpha_topo_r_train": m_in["alpha_topo_r"], "alpha_topo_r_test": m_out["alpha_topo_r"],
-            "alpha_topo_r_ceil": m_ceil["alpha_topo_r"],
-            "apf_absdiff_train": abs(m_in["apf_sim"] - m_in["apf_emp"]),
-            "apf_absdiff_test": abs(m_out["apf_sim"] - m_out["apf_emp"]),
+            "pow_topo_r_train": m_in["pow_topo_r"], "pow_topo_r_test": m_out["pow_topo_r"],
+            "pow_topo_r_ceil": m_ceil["pow_topo_r"],
             "fc_r_train": fc_r(z["fc_sim"], fc_train), "fc_r_test": fc_r(z["fc_sim"], fc_test),
             "fc_r_ceil": fc_r(fc_train, fc_test),
         })
@@ -223,92 +281,93 @@ def _box(ax, data: list, labels: list, colors: list, ylabel: str, ref=None, ref_
     ax.set_ylabel(ylabel)
 
 
-def _topo(ax, pos2d: dict, names: list[str], values: np.ndarray, vmin, vmax, title):
+def _topo(ax, pos2d: dict, names: list[str], values: np.ndarray, vmin, vmax, title, cmap="viridis"):
     from matplotlib.tri import Triangulation
-    xy = np.array([pos2d[n] for n in names])
-    tri = Triangulation(xy[:, 1], xy[:, 0])
-    cs = ax.tricontourf(tri, values, levels=np.linspace(vmin, vmax, 12), cmap="viridis", extend="both")
-    ax.scatter(xy[:, 1], xy[:, 0], s=3, color="white", lw=0)
+    xy = np.array([pos2d[n] for n in names])        # (right, front): nose up, left on the left
+    tri = Triangulation(xy[:, 0], xy[:, 1])
+    cs = ax.tricontourf(tri, values, levels=np.linspace(vmin, vmax, 12), cmap=cmap, extend="both")
+    ax.scatter(xy[:, 0], xy[:, 1], s=3, color="white", lw=0)
     r = np.abs(xy).max() * 1.08
     ax.add_patch(plt.Circle((0, 0), r, fill=False, color=INK_2, lw=0.8))
     ax.plot([-0.12 * r, 0, 0.12 * r], [r, 1.12 * r, r], color=INK_2, lw=0.8)
-    ax.set_xlim(-1.2 * r, 1.2 * r)
-    ax.set_ylim(-1.2 * r, 1.25 * r)
+    for x, t in ((-1.1 * r, "L"), (1.1 * r, "R")):
+        ax.text(x, 0, t, ha="center", va="center", fontsize=7, color=INK_2)
+    ax.set_xlim(-1.15 * r, 1.15 * r)
+    ax.set_ylim(-1.15 * r, 1.2 * r)
     ax.set_aspect("equal")
     ax.axis("off")
-    ax.set_title(title, pad=10)
+    ax.set_title(title)
     return cs
 
 
 def fig_eeg_example(arr: dict, row: dict, pos2d: dict, cfg: dict, out: Out) -> None:
     freqs, names = arr["freqs"], arr["names"]
-    band = (freqs >= cfg["fmin"]) & (freqs <= 30)
+    fmin, fmax = cfg["fmin"], cfg["fmax"]
+    band = (freqs >= fmin) & (freqs <= 30)
     S, E = smooth(arr["psd_sim"]), smooth(arr["psd_emp"])
-    fit = (freqs >= cfg["fmin"]) & (freqs <= cfg["fmax"])
+    fit = (freqs >= fmin) & (freqs <= fmax)
     chans = [c for c in EXAMPLE_CHANNELS if c in names] or names[:4]
-    fig = plt.figure(figsize=(7.2, 3.6))
-    gs = fig.add_gridspec(2, 4, height_ratios=[1, 1.15], hspace=0.55, wspace=0.35)
-    for k, c in enumerate(chans):
-        ax = fig.add_subplot(gs[0, k])
+    fig = plt.figure(figsize=(7.2, 5.0), layout="constrained")
+    fig.suptitle(f"sub-{row['subject']}: spectral r = {row['spec_r_fit']:.2f}, "
+                 f"power topography r = {row['pow_topo_r_fit']:.2f}", fontsize=9)
+    top, bottom = fig.subfigures(2, 1, height_ratios=[1, 1.35], hspace=0.04)
+    axs = top.subplots(1, len(chans))
+    for k, (ax, c) in enumerate(zip(axs, chans)):
         i = names.index(c)
         # both scaled to their own fitted-band power, as the loss compares them
-        ax.semilogy(freqs[band], E[i, band] / E[i, fit].sum(), color=INK_2, label="empirical")
-        ax.semilogy(freqs[band], S[i, band] / S[i, fit].sum(), color=C_FIT, label="model")
-        ax.axvspan(cfg["fmax"], 30, color="#f0efec", lw=0)
+        ax.plot(freqs[band], E[i, band] / E[i, fit].sum(), color=INK_2, label="empirical")
+        ax.plot(freqs[band], S[i, band] / S[i, fit].sum(), color=C_FIT, label="model")
+        ax.axvspan(fmax, 30, color="#f0efec", lw=0, label="not fitted" if k == 0 else None)
+        ax.set_xlim(freqs[band][0], 30)
+        ax.set_ylim(bottom=0)
         ax.set_title(c)
-        ax.set_xlabel("Hz")
-        if k == 0:
-            ax.set_ylabel("relative power")
-            ax.legend(frameon=False, loc="lower left")
-            panel(ax, "a")
-    a = (freqs >= 8) & (freqs <= 12)
-    rel = lambda P: P[:, a].sum(1) / P[:, fit].sum(1)  # noqa: E731
-    re, rs = rel(E), rel(S)
-    lo, hi = np.percentile(np.r_[re, rs], [2, 98])
-    ax1 = fig.add_subplot(gs[1, 0:2])
-    _topo(ax1, pos2d, names, re, lo, hi, "empirical alpha (8-12 Hz / 1-15 Hz)")
+        ax.set_xlabel("frequency (Hz)")
+    axs[0].set_ylabel("relative power")
+    axs[0].legend(frameon=False, loc="upper right", handlelength=1.2)
+    panel(axs[0], "a")
+    te, ts = band_power_topo(arr["psd_emp"], freqs, fmin, fmax), band_power_topo(arr["psd_sim"], freqs, fmin, fmax)
+    lo, hi = np.percentile(np.r_[te, ts], [2, 98])
+    ax1, ax2 = bottom.subplots(1, 2)
+    _topo(ax1, pos2d, names, te, lo, hi, f"empirical {fmin:g}-{fmax:g} Hz power")
+    cs = _topo(ax2, pos2d, names, ts, lo, hi, f"model (r = {row['pow_topo_r_fit']:.2f})")
+    bottom.colorbar(cs, ax=[ax1, ax2], shrink=0.75, format="%.2f", label="power / channel mean")
     panel(ax1, "b")
-    ax2 = fig.add_subplot(gs[1, 2:4])
-    cs = _topo(ax2, pos2d, names, rs, lo, hi, f"model  (r = {row['alpha_topo_r_fit']:.2f})")
-    fig.colorbar(cs, ax=[ax1, ax2], shrink=0.7, label="relative alpha power")
-    fig.suptitle(f"sub-{row['subject']}: spectral r = {row['spec_r_fit']:.2f}, "
-                 f"alpha peak {row['apf_emp']:.1f} Hz (data) vs {row['apf_sim_fit']:.1f} Hz (model)", fontsize=8)
     out.fig(fig, "fig2_eeg_example")
 
 
 def fig_eeg_population(df: pd.DataFrame, out: Out) -> None:
-    fig, axs = plt.subplots(1, 3, figsize=(7.2, 2.6), constrained_layout=True)
-    _box(axs[0], [df.spec_r_init, df.spec_r_fit, df.ceil_chunk_spec_r, df.ceil_half_spec_r],
-         ["start", "fitted", "1 chunk\nvs rest", "half vs\nhalf"], [C_INIT, C_FIT, NEUTRAL_C, NEUTRAL_C],
+    fig, axs = plt.subplots(1, 3, figsize=(8.4, 2.7), layout="constrained",
+                            gridspec_kw={"width_ratios": [1, 1, 0.7]})
+    labels = ["start", "fitted", "1 chunk\nvs rest", "half vs\nhalf"]
+    colors = [C_INIT, C_FIT, NEUTRAL_C, NEUTRAL_C]
+    _box(axs[0], [df.spec_r_init, df.spec_r_fit, df.ceil_chunk_spec_r, df.ceil_half_spec_r], labels, colors,
          "spectral r (median over channels)")
+    axs[0].set_title("spectral shape")
     panel(axs[0], "a")
-    ax = axs[1]
-    old = df.old.to_numpy(bool)
-    for m, c, lab in ((~old, YOUNG_C, "young"), (old, OLD_C, "old")):
-        ax.scatter(df.apf_emp[m], df.apf_sim_fit[m], s=8, color=c, lw=0, alpha=0.8, label=lab)
-    lim = [np.nanmin(np.r_[df.apf_emp, df.apf_sim_fit]) - 0.2, np.nanmax(np.r_[df.apf_emp, df.apf_sim_fit]) + 0.2]
-    ax.plot(lim, lim, color=INK_2, lw=0.8, ls="--")
-    ok = df[["apf_emp", "apf_sim_fit"]].dropna()
-    r, p = stats.pearsonr(ok.apf_emp, ok.apf_sim_fit)
-    ax.set_title(f"alpha peak frequency (r = {r:.2f})")
-    ax.set_xlabel("empirical (Hz)")
-    ax.set_ylabel("model (Hz)")
-    ax.legend(frameon=False)
-    panel(ax, "b")
-    _box(axs[2], [df.alpha_topo_r_init, df.alpha_topo_r_fit, df.ceil_chunk_alpha_topo_r, df.ceil_half_alpha_topo_r],
-         ["start", "fitted", "1 chunk\nvs rest", "half vs\nhalf"], [C_INIT, C_FIT, NEUTRAL_C, NEUTRAL_C],
-         "alpha topography r")
-    panel(axs[2], "c")
+    _box(axs[1], [df.pow_topo_r_init, df.pow_topo_r_fit, df.ceil_chunk_pow_topo_r, df.ceil_half_pow_topo_r],
+         labels, colors, "power topography r")
+    axs[1].set_title("scalp distribution of power")
+    panel(axs[1], "b")
+    ax = axs[2]
+    for x0, x1 in zip(df.spec_r_init, df.spec_r_fit):
+        ax.plot([0, 1], [x0, x1], color=NEUTRAL_C, lw=0.4, alpha=0.5)
+    ax.scatter(np.zeros(len(df)), df.spec_r_init, s=6, color=C_INIT, lw=0)
+    ax.scatter(np.ones(len(df)), df.spec_r_fit, s=6, color=C_FIT, lw=0)
+    ax.set_xticks([0, 1], ["start", "fitted"])
+    ax.set_xlim(-0.4, 1.4)
+    ax.set_ylabel("EEG spectral r")
+    ax.set_title("start vs fitted")
+    panel(ax, "c")
     out.fig(fig, "fig2_eeg_population")
 
 
 def fig_bold(arr: dict, run, df: pd.DataFrame, regions_order, out: Out) -> None:
     z = run.sim
-    fig = plt.figure(figsize=(7.2, 2.7))
-    gs = fig.add_gridspec(1, 4, wspace=0.45, width_ratios=[1, 1, 1.1, 1])
+    fig, axs = plt.subplots(1, 4, figsize=(7.2, 2.4), layout="constrained",
+                            gridspec_kw={"width_ratios": [1, 1, 1.15, 0.75]})
     o = regions_order
     for k, (key, t) in enumerate((("fc_emp", "empirical FC"), ("fc_sim", f"model FC (r = {fc_r(z['fc_sim'], z['fc_emp']):.2f})"))):
-        ax = fig.add_subplot(gs[0, k])
+        ax = axs[k]
         M = z[key][np.ix_(o, o)].copy()
         np.fill_diagonal(M, np.nan)
         lim = np.nanpercentile(np.abs(M), 98)
@@ -319,31 +378,37 @@ def fig_bold(arr: dict, run, df: pd.DataFrame, regions_order, out: Out) -> None:
         ax.grid(False)
         if k == 0:
             panel(ax, "a")
-    ax = fig.add_subplot(gs[0, 2])
+    ax = axs[2]
     kmin = int(run.cfg.get("dfc_kmin", 1))
-    lo, hi = np.percentile(np.r_[upper(z["fcd_emp"], kmin), upper(z["fcd_sim"], kmin)], [0.5, 99.5])
-    bins = np.linspace(lo, hi, 40)
-    for key, c, lab in (("fcd_emp", INK_2, "empirical"), ("fcd_sim_init", C_INIT, "start"), ("fcd_sim", C_FIT, "model")):
-        if key in z.files:
-            ax.hist(upper(z[key], kmin), bins=bins, density=True, histtype="step", color=c, lw=1.5, label=lab)
-    ax.set_xlabel("FCD value (corr. between windows)")
+    emp, sim = upper(z["fcd_emp"], kmin), upper(z["fcd_sim"], kmin)
+    lo, hi = np.percentile(np.r_[emp, sim], [0.5, 99.5])
+    bins = np.linspace(lo, hi, 45)
+    ax.hist(emp, bins=bins, density=True, histtype="stepfilled", color=INK_2, alpha=0.35,
+                          edgecolor=INK_2, lw=1.0, label="empirical", zorder=1)
+    if "fcd_sim_init" in z.files:
+        ax.hist(upper(z["fcd_sim_init"], kmin), bins=bins, density=True, histtype="step",
+                color=C_INIT, lw=1.0, ls="--", label="start", zorder=2)
+    ax.hist(sim, bins=bins, density=True, histtype="step", color=C_FIT, lw=1.6, label="model",
+                          zorder=3)
+    ax.set_xlim(lo, hi)
+    ax.set_xlabel("FCD value")
     ax.set_ylabel("density")
-    ax.legend(frameon=False, loc="upper left")
+    ax.legend(frameon=False, loc="upper right")
     ax.set_title("FCD distribution")
     panel(ax, "b")
-    ax = fig.add_subplot(gs[0, 3])
-    _box(ax, [df.fc_r_fit], ["fitted"], [C_FIT], "FC correlation (sim vs emp)")
-    ax.set_title(f"median {df.fc_r_fit.median():.2f}, n = {df.fc_r_fit.notna().sum()}")
+    ax = axs[3]
+    _box(ax, [df.fc_r_fit], [f"n = {df.fc_r_fit.notna().sum()}"], [C_FIT], "FC r (model vs data)")
+    ax.set_title(f"all subjects\nmedian {df.fc_r_fit.median():.2f}")
     panel(ax, "c")
     out.fig(fig, "fig2_bold")
 
 
 def fig_baselines(df: pd.DataFrame, out: Out) -> None:
-    fig, axs = plt.subplots(1, 3, figsize=(7.2, 2.7), constrained_layout=True,
-                            gridspec_kw={"width_ratios": [1.5, 1, 1]})
+    fig, axs = plt.subplots(1, 2, figsize=(5.4, 2.7), layout="constrained",
+                            gridspec_kw={"width_ratios": [1.5, 1]})
     _box(axs[0], [df.fc_r_init, df.sc_fc_r_best, df.fc_r_fit, df.ceil_fc_half_r],
          ["model at\nstart", "SC-FC", "model\nfitted", "half vs half\n(ceiling)"],
-         [C_INIT, C_SC, C_FIT, NEUTRAL_C], "FC correlation with empirical FC")
+         [C_INIT, C_SC, C_FIT, NEUTRAL_C], "FC r with empirical FC")
     panel(axs[0], "a")
     ax = axs[1]
     ax.scatter(df.sc_fc_r_best, df.fc_r_fit, s=8, color=C_FIT, lw=0, alpha=0.8)
@@ -353,59 +418,203 @@ def fig_baselines(df: pd.DataFrame, out: Out) -> None:
     ax.set_ylabel("model FC r")
     ax.set_title(f"model > SC in {np.mean(df.fc_r_fit > df.sc_fc_r_best):.0%}")
     panel(ax, "b")
-    ax = axs[2]
-    for a, b, c in ((df.spec_r_init, df.spec_r_fit, INK_2),):
-        for x0, x1 in zip(a, b):
-            ax.plot([0, 1], [x0, x1], color=NEUTRAL_C, lw=0.4, alpha=0.5)
-    ax.scatter(np.zeros(len(df)), df.spec_r_init, s=6, color=C_INIT, lw=0)
-    ax.scatter(np.ones(len(df)), df.spec_r_fit, s=6, color=C_FIT, lw=0)
-    ax.set_xticks([0, 1], ["start", "fitted"])
-    ax.set_xlim(-0.4, 1.4)
-    ax.set_ylabel("EEG spectral r")
-    ax.set_title("EEG: start vs fitted")
-    panel(ax, "c")
     out.fig(fig, "fig2_baselines")
 
 
-def fig_specificity(S_eeg, S_fc, id_eeg, id_fc, order, out: Out) -> None:
-    fig, axs = plt.subplots(1, 3, figsize=(7.2, 2.6), constrained_layout=True)
-    for ax, S, t, letter in ((axs[0], S_eeg, "EEG spectra", "a"), (axs[1], S_fc, "BOLD FC", "b")):
+def fig_specificity(S_eeg, S_fc, S_sc, ids: dict, order, out: Out) -> None:
+    fig, axs = plt.subplots(1, 4, figsize=(7.2, 2.8), layout="constrained",
+                            gridspec_kw={"width_ratios": [1, 1, 1, 1.1]})
+    fig.get_layout_engine().set(wspace=0.12)
+    mats = ((S_eeg, "EEG\nmodel vs data", "a"), (S_fc, "BOLD\nmodel FC vs FC", "b"),
+            (S_sc, "BOLD baseline\nSC vs FC", "c"))
+    for ax, (S, t, letter) in zip(axs, mats):
         M = S[np.ix_(order, order)]
         im = ax.imshow(M, cmap="viridis", interpolation="nearest",
                        vmin=np.percentile(M, 2), vmax=np.percentile(M, 99.5))
         ax.set_xlabel("data of subject j")
-        ax.set_ylabel("model of subject i")
         ax.set_title(t)
         ax.grid(False)
         ax.set_xticks([])
         ax.set_yticks([])
-        fig.colorbar(im, ax=ax, shrink=0.75)
+        fig.colorbar(im, ax=ax, location="bottom", shrink=0.8, format="%.2f", pad=0.01)
         panel(ax, letter)
-    ax = axs[2]
-    for k, (S, c, lab) in enumerate(((S_eeg, C_FIT, "EEG"), (S_fc, C_SC, "FC"))):
-        n = len(S)
-        off = ~np.eye(n, dtype=bool)
-        own = np.diag(S)
-        other = np.array([S[i, off[i]].mean() for i in range(n)])
-        d = own - other
-        ax.boxplot(d, positions=[k], widths=0.5, showfliers=False, patch_artist=True,
-                   medianprops={"color": "white"}, boxprops={"facecolor": c, "edgecolor": c},
-                   whiskerprops={"color": c}, capprops={"color": c})
-    ax.axhline(0, color=INK_2, lw=0.8, ls="--")
-    ax.set_xticks([0, 1], [f"EEG\nacc {id_eeg['acc_data_to_model']:.0%}", f"FC\nacc {id_fc['acc_data_to_model']:.0%}"])
-    ax.set_ylabel("own data - mean other data")
-    ax.set_title("self advantage")
-    panel(ax, "c")
+    axs[0].set_ylabel("predictor of subject i\n(sorted by age)")
+    d = []
+    for S in (S_eeg, S_fc, S_sc):
+        off = ~np.eye(len(S), dtype=bool)
+        d.append(np.diag(S) - np.array([S[i, off[i]].mean() for i in range(len(S))]))
+    labels = [f"{k}\n{ids[key]['acc_data_to_model']:.0%}" for k, key in (("EEG", "eeg"), ("model\nFC", "fc"),
+                                                                           ("SC", "sc"))]
+    _box(axs[3], d, labels, [C_FIT, C_FIT, C_SC], "own - mean other", ref=0)
+    axs[3].set_title("self advantage\n(+ identification acc.)")
+    panel(axs[3], "d")
     out.fig(fig, "fig2_specificity")
 
 
 def fig_heldout(ho: pd.DataFrame, out: Out) -> None:
-    fig, axs = plt.subplots(1, 2, figsize=(5.4, 2.6), constrained_layout=True)
-    for ax, key, lab, letter in ((axs[0], "spec_r", "EEG spectral r", "a"), (axs[1], "fc_r", "FC r", "b")):
+    fig, axs = plt.subplots(1, 3, figsize=(7.2, 2.6), layout="constrained")
+    for ax, key, lab, letter in ((axs[0], "spec_r", "EEG spectral r", "a"),
+                                 (axs[1], "pow_topo_r", "EEG power topography r", "b"),
+                                 (axs[2], "fc_r", "FC r", "c")):
         _box(ax, [ho[f"{key}_train"], ho[f"{key}_test"], ho[f"{key}_ceil"]],
-             ["fitted half", "held-out\nhalf", "half vs half\n(ceiling)"], [C_FIT, C_ALT, NEUTRAL_C], lab)
+             ["fitted\nhalf", "held-out\nhalf", "half vs\nhalf"], [C_FIT, C_ALT, NEUTRAL_C], lab)
         panel(ax, letter)
     out.fig(fig, "fig2_heldout")
+
+
+def _paired(ax, a, b, x0=0, x1=1):
+    """Thin per-subject lines joining two boxes (start -> fitted)."""
+    for y0, y1 in zip(np.asarray(a, float), np.asarray(b, float)):
+        if np.isfinite(y0) and np.isfinite(y1):
+            ax.plot([x0, x1], [y0, y1], color=NEUTRAL_C, lw=0.3, alpha=0.35, zorder=1)
+
+
+NET_SHORT = {"VisCent": "Vis", "VisPeri": "Vis", "SomMot": "SMN", "DorsAttn": "DAN", "SalVentAttn": "VAN",
+             "Limbic": "Lim", "Cont": "FPN", "Default": "DMN", "TempPar": "TP", "Cerebellum": "Cb",
+             "Hippocampus": "Sub", "BasalGanglia": "Sub", "Thalamus": "Sub", "Brainstem": "Sub"}
+
+
+def _net_ticks(ax, groups: list[str], label: bool):
+    """Block boundaries + block names on an FC matrix whose rows are sorted by network."""
+    short = [NET_SHORT.get(g, g) for g in groups]
+    starts = [0] + [k for k in range(1, len(short)) if short[k] != short[k - 1]]
+    ends = starts[1:] + [len(short)]
+    for b in starts[1:]:
+        ax.axhline(b - 0.5, color="k", lw=0.4)
+        ax.axvline(b - 0.5, color="k", lw=0.4)
+    centres = [(a + b - 1) / 2 for a, b in zip(starts, ends)]
+    names = [short[a] for a in starts]
+    ax.set_yticks(centres, names if label else [], fontsize=6)
+    ax.set_xticks(centres, names, fontsize=6, rotation=90)
+    ax.tick_params(length=0, pad=1)
+
+
+def fig_fit_quality(arr: dict, run, row: dict, df: pd.DataFrame, pos2d: dict, regions_order, region_groups,
+                    out: Out) -> None:
+    """Main Fig. 2 -- one model reproduces both modalities (in-sample):
+    a example EEG (PSD at 4 channels + power topography), b example FC + FCD,
+    c EEG metrics across subjects, d FC r across subjects vs baselines. The
+    example is the subject with the median spectral r."""
+    z, cfg = run.sim, run.cfg
+    freqs, names = arr["freqs"], arr["names"]
+    fmin, fmax = cfg["fmin"], cfg["fmax"]
+    fig = plt.figure(figsize=(7.2, 8.4), layout="constrained")
+    r1, r2, r3 = fig.subfigures(3, 1, height_ratios=[1.15, 1.05, 1.1], hspace=0.03)
+
+    # -- a: example subject EEG
+    fa_psd, fa_topo = r1.subfigures(1, 2, width_ratios=[1.25, 1], wspace=0.02)
+    fa_psd.suptitle(f"median subject (sub-{row['subject']}): spectral r = {row['spec_r_fit']:.2f}", fontsize=9)
+    band = (freqs >= fmin) & (freqs <= 30)
+    fit = (freqs >= fmin) & (freqs <= fmax)
+    S, E = smooth(arr["psd_sim"]), smooth(arr["psd_emp"])
+    chans = [c for c in EXAMPLE_CHANNELS if c in names] or names[:4]
+    axs = fa_psd.subplots(2, 2, sharex=True)
+    for k, (ax, c) in enumerate(zip(axs.flat, chans)):
+        i = names.index(c)
+        ax.plot(freqs[band], E[i, band] / E[i, fit].sum(), color=INK_2,
+                label=f"data (mean of {int(row['n_chunks'])} 2-s chunks)")
+        ax.plot(freqs[band], S[i, band] / S[i, fit].sum(), color=C_FIT, label="model (one 2-s simulation)")
+        ax.axvspan(fmax, 30, color="#f0efec", lw=0, label="not fitted" if k == 0 else None)
+        ax.set_xlim(freqs[band][0], 30)
+        ax.set_ylim(bottom=0)
+        ax.text(0.97, 0.93, c, transform=ax.transAxes, ha="right", va="top", fontsize=8, fontweight="bold")
+    for ax in axs[1]:
+        ax.set_xlabel("frequency (Hz)")
+    for ax in axs[0]:
+        ax.tick_params(labelbottom=False)
+    for ax in axs[:, 0]:
+        ax.set_ylabel("relative power")
+    fa_psd.legend(*axs[0, 0].get_legend_handles_labels(), loc="outside lower center", ncol=2, frameon=False,
+                  fontsize=6.5, handlelength=1.2, columnspacing=1.0)
+    panel(axs[0, 0], "a")
+    te = band_power_topo(arr["psd_emp"], freqs, fmin, fmax)
+    ts = band_power_topo(arr["psd_sim"], freqs, fmin, fmax)
+    lo, hi = np.percentile(np.r_[te, ts], [2, 98])
+    t1, t2 = fa_topo.subplots(1, 2)
+    _topo(t1, pos2d, names, te, lo, hi, "data")
+    cs = _topo(t2, pos2d, names, ts, lo, hi, "model")
+    fa_topo.suptitle(f"{fmin:g}-{fmax:g} Hz power (topography r = {row['pow_topo_r_fit']:.2f})", fontsize=9)
+    cb = fa_topo.colorbar(cs, ax=[t1, t2], location="bottom", shrink=0.7, label="power / channel mean")
+    cb.set_ticks(np.linspace(lo, hi, 4))
+    cb.ax.xaxis.set_major_formatter("{x:.1f}")
+
+    # -- b: example subject BOLD
+    fb_fc, fb_fcd = r2.subfigures(1, 2, width_ratios=[1.6, 1], wspace=0.02)
+    o = regions_order
+    mats = []
+    for key in ("fc_emp", "fc_sim"):
+        M = z[key][np.ix_(o, o)].copy()
+        np.fill_diagonal(M, np.nan)
+        mats.append(M)
+    lim = np.nanpercentile(np.abs(np.concatenate([m.ravel() for m in mats])), 98)
+    ax1, ax2 = fb_fc.subplots(1, 2)
+    for k, (ax, M, t) in enumerate(((ax1, mats[0], "data"), (ax2, mats[1], "model"))):
+        im = ax.imshow(M, cmap="RdBu_r", vmin=-lim, vmax=lim, interpolation="nearest")
+        ax.set_title(t)
+        ax.grid(False)
+        _net_ticks(ax, region_groups, label=k == 0)
+    fb_fc.colorbar(im, ax=[ax1, ax2], shrink=0.8, format="%.1f", label="FC (Pearson r)")
+    fb_fc.suptitle(f"static FC, one shared scale (r = {fc_r(z['fc_sim'], z['fc_emp']):.2f})", fontsize=9)
+    panel(ax1, "b")
+    ax = fb_fcd.subplots()
+    kmin = int(cfg.get("dfc_kmin", 1))
+    emp, sim = upper(z["fcd_emp"], kmin), upper(z["fcd_sim"], kmin)
+    hlo, hhi = np.percentile(np.r_[emp, sim], [0.5, 99])
+    bins = np.linspace(hlo, hhi, 40)
+    ymax = max(np.histogram(v, bins=bins, density=True)[0].max() for v in (emp, sim))
+    ax.hist(emp, bins=bins, density=True, histtype="stepfilled", color=INK_2, alpha=0.35,
+            edgecolor=INK_2, lw=1.0, label="data", zorder=1)
+    if "fcd_sim_init" in z.files:
+        ax.hist(upper(z["fcd_sim_init"], kmin), bins=bins, density=True, histtype="step",
+                color=C_INIT, lw=1.0, ls="--", label="start", zorder=2)
+    ax.hist(sim, bins=bins, density=True, histtype="step", color=C_FIT, lw=1.6, label="model", zorder=3)
+    ax.set_xlim(hlo, hhi)
+    ax.set_ylim(0, 1.25 * ymax)
+    ax.set_xlabel("FCD value")
+    ax.set_ylabel("density")
+    ax.legend(frameon=False, loc="upper right", fontsize=6.5)
+    ttl = "FCD distribution"
+    if "fcd_ks_fit" in row and np.isfinite(row["fcd_ks_fit"]):
+        ttl += f"\nKS = {row['fcd_ks_fit']:.2f}"
+        if np.isfinite(row.get("fcd_ks_init", np.nan)):
+            ttl += f" (start {row['fcd_ks_init']:.2f})"
+    ax.set_title(ttl)
+
+    # -- c, d: all subjects; same reference set in both
+    fc_, fd_ = r3.subfigures(1, 2, width_ratios=[2, 1.35], wspace=0.02)
+    fc_.suptitle(f"EEG, all subjects (n = {len(df)})", fontsize=9)
+    c1, c2 = fc_.subplots(1, 2)
+    labels = ["start", "fitted", "single-chunk", SPLIT_HALF.replace(" reference", ""),
+              POPULATION.replace(" reference", "")]
+    colors = [C_INIT, C_FIT, NEUTRAL_C, NEUTRAL_C, NEUTRAL_C]
+    for ax, key, lab in ((c1, "spec_r", "spectral r (median over channels)"),
+                         (c2, "pow_topo_r", "power topography r")):
+        _box(ax, [df[f"{key}_init"], df[f"{key}_fit"], df[f"ceil_chunk_{key}"], df[f"ceil_half_{key}"],
+                  df[f"{key}_group"]], labels, colors, lab)
+        _paired(ax, df[f"{key}_init"], df[f"{key}_fit"])
+        _ref_bracket(ax, 2, 4)
+    panel(c1, "c")
+    fd_.suptitle(f"BOLD, all subjects (n = {len(df)})", fontsize=9)
+    d = fd_.subplots()
+    _box(d, [df.fc_r_init, df.fc_r_fit, df.sc_fc_r_best, df.ceil_fc_half_r, df.fc_r_group],
+         ["start", "fitted", "SC-FC", labels[3], labels[4]],
+         [C_INIT, C_FIT, C_SC, NEUTRAL_C, NEUTRAL_C], "FC r with data")
+    _paired(d, df.fc_r_init, df.fc_r_fit)
+    _ref_bracket(d, 3, 4)
+    panel(d, "d")
+    out.fig(fig, "fig2_fit_quality")
+
+
+def _ref_bracket(ax, i0: int, i1: int):
+    """Rotated tick labels, a divider before the empirical references, and a
+    'references' label above them."""
+    ax.tick_params(axis="x", rotation=35)
+    for t in ax.get_xticklabels():
+        t.set_ha("right")
+        t.set_rotation_mode("anchor")
+    ax.axvline(i0 - 0.5, color="#d8d7d2", lw=0.6)
+    ax.text((i0 + i1) / 2, 1.0, "references", transform=ax.get_xaxis_transform(), ha="center", va="bottom",
+            fontsize=6.5, color=INK_2)
 
 
 # ---------------------------------------------------------------------------
@@ -437,32 +646,30 @@ def main() -> None:
         arrs.append(arr)
         if (k + 1) % 25 == 0:
             print(f"  {k + 1}/{len(runs)}")
-    df = pd.DataFrame(rows).merge(participants(args.bids, args.age_split)[["subject", "age", "sex", "old"]],
-                                  on="subject", how="left")
-    df["apf_absdiff_fit"] = (df.apf_sim_fit - df.apf_emp).abs()
-    df["apf_absdiff_init"] = (df.apf_sim_init - df.apf_emp).abs()
+    df = pd.DataFrame(rows)
+    df["fc_r_group"] = group_fc_reference(arrs)
+    df[["spec_r_group", "pow_topo_r_group"]] = group_eeg_reference(arrs, runs[0].cfg["fmin"], runs[0].cfg["fmax"]).to_numpy()
+    df = df.merge(participants(args.bids, args.age_split)[["subject", "age", "sex", "old"]],
+                  on="subject", how="left")
     out.table(df, "fit_quality_subjects")
 
     # -- headline numbers
-    ok = df[["apf_emp", "apf_sim_fit"]].dropna()
     num = {
         "n_subjects": len(df),
         "eeg": {k: summary(df[k]) for k in ("spec_r_fit", "spec_r_init", "ceil_chunk_spec_r", "ceil_half_spec_r",
-                                             "alpha_topo_r_fit", "alpha_topo_r_init", "ceil_chunk_alpha_topo_r",
-                                             "ceil_half_alpha_topo_r", "apf_absdiff_fit", "apf_absdiff_init")},
-        "apf_sim_vs_emp": {"pearson_r": stats.pearsonr(ok.apf_emp, ok.apf_sim_fit)[0],
-                           "pearson_p": stats.pearsonr(ok.apf_emp, ok.apf_sim_fit)[1],
-                           "spearman_rho": stats.spearmanr(ok.apf_emp, ok.apf_sim_fit)[0], "n": len(ok)},
+                                             "pow_topo_r_fit", "pow_topo_r_init", "ceil_chunk_pow_topo_r",
+                                             "ceil_half_pow_topo_r", "spec_r_group", "pow_topo_r_group")},
         "bold": {k: summary(df[k]) for k in ("fc_r_fit", "fc_r_init", "sc_fc_r", "sc_fc_r_log", "sc_fc_r_best",
-                                              "ceil_fc_half_r", "ceil_fc_sb", "fcd_ks_fit", "fcd_ks_init")
+                                              "ceil_fc_half_r", "ceil_fc_sb", "fc_r_group", "fcd_ks_fit", "fcd_ks_init")
                  if k in df},
         "tests": {
             "fc_fit_vs_sc_best": wilcoxon(df.fc_r_fit, df.sc_fc_r_best),
             "fc_fit_vs_init": wilcoxon(df.fc_r_fit, df.fc_r_init),
             "spec_r_fit_vs_init": wilcoxon(df.spec_r_fit, df.spec_r_init),
-            "alpha_topo_fit_vs_init": wilcoxon(df.alpha_topo_r_fit, df.alpha_topo_r_init),
+            "pow_topo_fit_vs_init": wilcoxon(df.pow_topo_r_fit, df.pow_topo_r_init),
             "spec_r_fit_vs_single_chunk_ceiling": wilcoxon(df.spec_r_fit, df.ceil_chunk_spec_r),
             "fc_fit_vs_half_ceiling": wilcoxon(df.fc_r_fit, df.ceil_fc_half_r),
+            "fc_fit_vs_group_loso": wilcoxon(df.fc_r_fit, df.fc_r_group),
         },
         "fc_fit_over_ceiling_median": float(np.median(df.fc_r_fit / df.ceil_fc_half_r)),
     }
@@ -481,18 +688,27 @@ def main() -> None:
                                                     if classify(lab[k])["group"] in GROUP_ORDER else 99, k))
     fig_bold(arrs[i], runs[i], df, order, out)
     fig_baselines(df, out)
+    fig_fit_quality(arrs[i], runs[i], df.iloc[i].to_dict(), df, scalp_positions_2d(subj), order,
+                    [classify(lab[k])["group"] for k in order], out)
 
     print("[fit quality] specificity matrices ...")
     S_eeg = eeg_specificity(arrs, runs[0].cfg["fmin"], runs[0].cfg["fmax"])
-    S_fc, n_common = fc_specificity(arrs)
+    S_fc, S_sc, n_common = fc_specificity(arrs)
     id_eeg = identifiability(S_eeg, args.n_perm, rng)
     id_fc = identifiability(S_fc, args.n_perm, rng)
-    id_fc["n_common_nodes"] = n_common
-    num["specificity"] = {"eeg": id_eeg, "fc": id_fc}
+    id_sc = identifiability(S_sc, args.n_perm, rng)
+    id_fc["n_common_nodes"] = id_sc["n_common_nodes"] = n_common
+
+    def self_adv(S):
+        off = ~np.eye(len(S), dtype=bool)
+        return np.diag(S) - np.array([S[i, off[i]].mean() for i in range(len(S))])
+    num["specificity"] = {"eeg": id_eeg, "fc": id_fc, "sc": id_sc,
+                          "fc_vs_sc_self_advantage": wilcoxon(self_adv(S_fc), self_adv(S_sc))}
     out.table(pd.DataFrame(S_eeg, index=df.subject, columns=df.subject), "specificity_eeg", index=True)
     out.table(pd.DataFrame(S_fc, index=df.subject, columns=df.subject), "specificity_fc", index=True)
+    out.table(pd.DataFrame(S_sc, index=df.subject, columns=df.subject), "specificity_sc", index=True)
     age_order = np.argsort(df.age.to_numpy())
-    fig_specificity(S_eeg, S_fc, id_eeg, id_fc, age_order, out)
+    fig_specificity(S_eeg, S_fc, S_sc, {"eeg": id_eeg, "fc": id_fc, "sc": id_sc}, age_order, out)
 
     if args.heldout_root:
         ho = heldout(args.heldout_root, args.bids, df)
@@ -507,7 +723,7 @@ def main() -> None:
             warnings.warn(f"no holdout.json runs under {args.heldout_root}")
 
     out.numbers("section2_fit_quality", num)
-    print(json.dumps({k: num[k] for k in ("n_subjects", "apf_sim_vs_emp", "fc_fit_over_ceiling_median")}, indent=1,
+    print(json.dumps({k: num[k] for k in ("n_subjects", "fc_fit_over_ceiling_median")}, indent=1,
                      default=float))
 
 
