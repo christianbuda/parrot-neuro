@@ -39,7 +39,7 @@ FORCE="${FORCE:-0}"                      # 1 = rebuild even if the .sif exists
 DEST="${DEST:-}"                         # optional rsync target (host:path); empty = just print the cmd
 # Build as real root by default (rootless userns is AppArmor-blocked on Ubuntu).
 # Set SUDO= (empty) if your box allows unprivileged userns and you'd rather not sudo.
-SUDO="${SUDO:-sudo}"
+SUDO="${SUDO-sudo}"
 [ "$(id -u)" -eq 0 ] && SUDO=""          # already root -> no sudo needed
 mkdir -p "$OUT"
 
