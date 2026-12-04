@@ -601,7 +601,8 @@ cp /pipeline/geometry.geom /pipeline/conductivities.cond /pipeline/neuronal_stre
     # "collect" returns the failure rc so the caller can decide (aggregate + exit later),
     # while still attempting the remaining solvers. Each call owns its OWN log file, so on
     # success it commits that per-solver marker (a rerun skips only the ones that finished).
-    CE_GPU=1; CE_HOME=1; CE_EXEC=/bin/bash
+    # No GPU: the solvers are CPU-only, and apptainer --nv injects host GL libs that break pymeshlab (OpenMEEG).
+    CE_GPU=0; CE_HOME=1; CE_EXEC=/bin/bash
     CE_BINDS=( "$BIDS_DIR:/bids:ro" "$OUTPUT_DIR:/derivatives" )
     container_exec "$image" -c "${pre}${cmd}" > "${log_file}.partial" 2>&1
     local rc=$?
