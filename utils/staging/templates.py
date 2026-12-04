@@ -5,6 +5,7 @@ Stages fixed, hand-picked template heads as pseudo-subjects, so Parrot can produ
 subject-independent reference / fallback forward models:
 
   sub-MNI09b       ICBM152 2009b nonlinear asymmetric, 0.5 mm  (T1w + T2w + PDw)
+  sub-MNI09bSym    ICBM152 2009b nonlinear symmetric, 0.5 mm   (T1w + T2w + PDw; New York Head brain)
   sub-OMM1         Oxford-MM-1 v1, 1 mm                        (T1w + FLAIR; OMM DTI tensor)
   sub-MNI152NLin6  FSL MNI152 6th gen, 1 mm                    (T1w; FSL HCP1065 DTI tensor)
   sub-HCP07        HCP average from Nicola, 0.7 mm             (T1w)
@@ -42,7 +43,6 @@ from common import write_dataset_description, write_participants_tsv
 SRC_ROOT = Path("/src")  # dir holding the *_DIR folders below
 DST_ROOT = Path("/dst")  # BIDS root; Parrot's derivatives/ is nested underneath
 
-MNI_DIR = "mni_icbm152_nlin_asym_09b"
 OMM_DIR = "Oxford-MM-1"
 FSL_DIR = "FSL_standard"      # copied from $FSLDIR/data/standard (FSL 6.0.6.5); not in the image
 HCP_DIR = "HCP_T1w_averaged"
@@ -54,7 +54,7 @@ FSL_URL = "https://fsl.fmrib.ox.ac.uk/fsl/"
 HCP_DESCRIPTION = "HCP template from Nicola"  # unpublished lab average: no URL
 LEMON_COHORTS = {"young": 152, "old": 72}       # cohort -> number of subjects
 
-SUBJECTS = ["sub-MNI09b", "sub-OMM1", "sub-MNI152NLin6", "sub-HCP07", "sub-LEMONyoung", "sub-LEMONold"]
+SUBJECTS = ["sub-MNI09b", "sub-MNI09bSym", "sub-OMM1", "sub-MNI152NLin6", "sub-HCP07", "sub-LEMONyoung", "sub-LEMONold"]
 
 # Orchestrator override columns, IN POSITIONAL ORDER (parsed by position:
 # col4=skip-T2-registration, col5=no-neck, col6=mp2rage).
@@ -121,17 +121,21 @@ def stage_volume(src: Path, dst: Path, url: str | None, description: str) -> Non
 # subjects
 # =============================================================================
 
-def stage_mni09b() -> None:
-    """ICBM152 2009b hires: T1w + T2w (charm) + PDw (archival)."""
-    sub, src, out = "sub-MNI09b", SRC_ROOT / MNI_DIR, DST_ROOT / "sub-MNI09b" / "anat"
-    print(f"\n=== staging {sub} (ICBM152 2009b, 0.5 mm) ===")
-    stage_volume(src / "mni_icbm152_t1_tal_nlin_asym_09b_hires.nii",
-                 out / f"{sub}_T1w.nii.gz", MNI_URL, "ICBM152 2009b nonlinear asymmetric T1w template, 0.5 mm")
-    stage_volume(src / "mni_icbm152_t2_tal_nlin_asym_09b_hires.nii",
-                 out / f"{sub}_T2w.nii.gz", MNI_URL, "ICBM152 2009b nonlinear asymmetric T2w template, 0.5 mm")
+def stage_mni09b(sub: str, sym: bool) -> None:
+    """ICBM152 2009b hires: T1w + T2w (charm) + PDw (archival).
+
+    The symmetric variant is the brain of the New York Head (same 0.5 mm grid).
+    """
+    variant, name = ("sym", "symmetric") if sym else ("asym", "asymmetric")
+    src, out = SRC_ROOT / f"mni_icbm152_nlin_{variant}_09b", DST_ROOT / sub / "anat"
+    print(f"\n=== staging {sub} (ICBM152 2009b {name}, 0.5 mm) ===")
+    stage_volume(src / f"mni_icbm152_t1_tal_nlin_{variant}_09b_hires.nii",
+                 out / f"{sub}_T1w.nii.gz", MNI_URL, f"ICBM152 2009b nonlinear {name} T1w template, 0.5 mm")
+    stage_volume(src / f"mni_icbm152_t2_tal_nlin_{variant}_09b_hires.nii",
+                 out / f"{sub}_T2w.nii.gz", MNI_URL, f"ICBM152 2009b nonlinear {name} T2w template, 0.5 mm")
     # PDw is archival: Parrot auto-discovers only T1w/T2w, so this is never consumed.
-    stage_volume(src / "mni_icbm152_pd_tal_nlin_asym_09b_hires.nii",
-                 out / f"{sub}_PDw.nii.gz", MNI_URL, "ICBM152 2009b nonlinear asymmetric PDw template, 0.5 mm (archival)")
+    stage_volume(src / f"mni_icbm152_pd_tal_nlin_{variant}_09b_hires.nii",
+                 out / f"{sub}_PDw.nii.gz", MNI_URL, f"ICBM152 2009b nonlinear {name} PDw template, 0.5 mm (archival)")
 
 
 def stage_omm1() -> None:
@@ -453,7 +457,9 @@ def inject_tensor(sub: str, dti: dict, url: str | None, label: str) -> None:
 
 # =============================================================================
 
-STAGERS = {"sub-MNI09b": stage_mni09b, "sub-OMM1": stage_omm1,
+STAGERS = {"sub-MNI09b": lambda: stage_mni09b("sub-MNI09b", sym=False),
+           "sub-MNI09bSym": lambda: stage_mni09b("sub-MNI09bSym", sym=True),
+           "sub-OMM1": stage_omm1,
            "sub-MNI152NLin6": stage_mni152nlin6, "sub-HCP07": stage_hcp07,
            **{f"sub-LEMON{c}": (lambda c=c: stage_lemon(c)) for c in LEMON_COHORTS}}
 TENSORS = {"sub-OMM1": (OMM_DTI, OMM_URL, "Oxford-MM-1"),
