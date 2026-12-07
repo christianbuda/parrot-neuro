@@ -6,6 +6,8 @@ subject-independent reference / fallback forward models:
 
   sub-MNI09b       ICBM152 2009b nonlinear asymmetric, 0.5 mm  (T1w + T2w + PDw)
   sub-MNI09bSym    ICBM152 2009b nonlinear symmetric, 0.5 mm   (T1w + T2w + PDw; New York Head brain)
+  sub-NYheadSym    New York Head (symmetric); anat = sub-MNI09bSym's  (head model: see nyhead.py)
+  sub-NYheadAsym   New York Head (asymmetric); anat = sub-MNI09b's    (head model: see nyhead.py)
   sub-OMM1         Oxford-MM-1 v1, 1 mm                        (T1w + FLAIR; OMM DTI tensor)
   sub-MNI152NLin6  FSL MNI152 6th gen, 1 mm                    (T1w; FSL HCP1065 DTI tensor)
   sub-HCP07        HCP average from Nicola, 0.7 mm             (T1w)
@@ -54,7 +56,7 @@ FSL_URL = "https://fsl.fmrib.ox.ac.uk/fsl/"
 HCP_DESCRIPTION = "HCP template from Nicola"  # unpublished lab average: no URL
 LEMON_COHORTS = {"young": 152, "old": 72}       # cohort -> number of subjects
 
-SUBJECTS = ["sub-MNI09b", "sub-MNI09bSym", "sub-OMM1", "sub-MNI152NLin6", "sub-HCP07", "sub-LEMONyoung", "sub-LEMONold"]
+SUBJECTS = ["sub-MNI09b", "sub-MNI09bSym", "sub-NYheadSym", "sub-NYheadAsym", "sub-OMM1", "sub-MNI152NLin6", "sub-HCP07", "sub-LEMONyoung", "sub-LEMONold"]
 
 # Orchestrator override columns, IN POSITIONAL ORDER (parsed by position:
 # col4=skip-T2-registration, col5=no-neck, col6=mp2rage).
@@ -162,6 +164,21 @@ def stage_mni152nlin6() -> None:
     stage_volume(src / "MNI152_T1_1mm.nii.gz", out / f"{sub}_T1w.nii.gz", FSL_URL,
                  "FSL MNI152 6th-generation nonlinear T1 template (whole head), 1 mm")
     copy_dti_sourcedata(src, HCP1065_DTI, FSL_URL, "FSL HCP1065", sub)
+
+
+def stage_nyhead(sub: str, twin: str) -> None:
+    """New York Head: its MRI is the ICBM152 2009b twin's, so copy the twin's staged anat.
+
+    The NY head model itself (tissues, mesh) replaces charm's in the derivatives, see nyhead.py.
+    """
+    print(f"\n=== staging {sub} (New York Head, anat copied from {twin}) ===")
+    out = DST_ROOT / sub / "anat"
+    for src in sorted((DST_ROOT / twin / "anat").glob(f"{twin}_*.nii.gz")):
+        dst = out / src.name.replace(twin, sub)
+        copy_nii(src, dst)
+        write_sidecar(dst, src, "https://www.parralab.org/nyhead/",
+                      f"New York Head anatomy: byte copy of {twin}'s {src.name}")
+        print(f"  {dst.name:32s} <- {twin}/anat/{src.name}")
 
 
 def stage_hcp07() -> None:
@@ -459,6 +476,8 @@ def inject_tensor(sub: str, dti: dict, url: str | None, label: str) -> None:
 
 STAGERS = {"sub-MNI09b": lambda: stage_mni09b("sub-MNI09b", sym=False),
            "sub-MNI09bSym": lambda: stage_mni09b("sub-MNI09bSym", sym=True),
+           "sub-NYheadSym": lambda: stage_nyhead("sub-NYheadSym", "sub-MNI09bSym"),
+           "sub-NYheadAsym": lambda: stage_nyhead("sub-NYheadAsym", "sub-MNI09b"),
            "sub-OMM1": stage_omm1,
            "sub-MNI152NLin6": stage_mni152nlin6, "sub-HCP07": stage_hcp07,
            **{f"sub-LEMON{c}": (lambda c=c: stage_lemon(c)) for c in LEMON_COHORTS}}
