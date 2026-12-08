@@ -823,7 +823,7 @@ for SUBJECT in "${PARTICIPANTS[@]}"; do
     MP2RAGE_SUBJECT=false
     NO_NECK_DECLARED=false
     if [ -f "$BIDS_DIR/participants.tsv" ]; then
-        SUB_ROW=$(grep "^sub-${SUBJECT}" "$BIDS_DIR/participants.tsv" 2>/dev/null)
+        SUB_ROW=$(grep -P "^sub-${SUBJECT}\t" "$BIDS_DIR/participants.tsv" 2>/dev/null)
         if [ -n "$SUB_ROW" ]; then
             if [ "$(echo "$SUB_ROW" | awk '{print tolower($4)}')" == "true" ]; then
                 simnibs_args+=("--skipregisterT2")
