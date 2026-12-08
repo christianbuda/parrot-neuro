@@ -1,7 +1,6 @@
-<h1>
-  <img src="assets/logo.png" alt="Parrot logo" width="120" align="absmiddle">
-  Parrot
-</h1>
+<p>
+  <img src="assets/parrot-banner.png" alt="PARROT — parrot logo with title" width="800">
+</p>
 
 <p>
   <strong>Subject-specific brain modeling, from MRI to EEG forward models.</strong>
