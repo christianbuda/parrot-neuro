@@ -9,5 +9,5 @@ rtree       # spatial index for trimesh ray/proximity queries (ray-cast fallback
 nibabel
 numpy
 meshio
-git+https://github.com/christianbuda/mesh_poisson_disk_sampling
-git+https://github.com/christianbuda/electrodes_positions_utils
+git+https://github.com/christianbuda/mesh_poisson_disk_sampling@a62ac25bffde4b51f6b5ecdb89acd33d55e4efc2
+git+https://github.com/christianbuda/electrodes_positions_utils@cc156c5ed799edfda144e3d4a27ff1933442c8b6
