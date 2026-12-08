@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Article section 2 -- the model reproduces each subject's EEG and BOLD.
 
-From one population of fits (default ``new_leadfields/1/atlas-100``) and
+From one population of fits (default ``new_leadfields/2/atlas-100``) and
 the BIDS derivatives, writes into ``--out``:
 
   EEG, example subject (fig2_eeg_example)
@@ -33,7 +33,7 @@ the BIDS derivatives, writes into ``--out``:
       (``gpu_fit.py variant --variant half-A``) scored on the other half.
 
     pixi run python examples/article/fit_quality.py \\
-        --root new_leadfields/1/atlas-100 --bids /srv/nfs-data/sisko/christian/parrot_LEMON
+        --root new_leadfields/2/atlas-100 --bids /srv/nfs-data/sisko/christian/parrot_LEMON
 
 Reads saved results only (no jax / GPU).
 """

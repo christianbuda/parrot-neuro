@@ -339,22 +339,37 @@ case "$CMD" in
         [ -d "$ARTICLE_ROOT" ] || { echo "ERROR: ARTICLE_ROOT=$ARTICLE_ROOT not found" >&2; exit 1; }
         ARTICLE_OUT="${ARTICLE_OUT:-$WORKDIR/parrot/article_fits}"
         case "$ARTICLE_OUT" in /*) ;; *) echo "ERROR: ARTICLE_OUT must be an absolute path, got '$ARTICLE_OUT'" >&2; exit 1 ;; esac
-        kinds=( "$@" ); [ "${#kinds[@]}" -gt 0 ] || kinds=( single heldout )
+        kinds=( "$@" )
+        # no kinds -> the original shared tasks.txt / logs (default "single heldout");
+        # explicit kinds -> their OWN task file + log dir (tasks_<kinds>.txt,
+        # logs_<kinds>/): the done-check matches logs by task index, so two
+        # task lists must never share a log dir
+        if [ "${#kinds[@]}" -gt 0 ]; then
+            tag="$(IFS=-; echo "${kinds[*]}")"
+            TASKS="$ARTICLE_OUT/tasks_${tag}.txt"; LOGS="$ARTICLE_OUT/logs_${tag}"
+        else
+            kinds=( single heldout ); TASKS="$ARTICLE_OUT/tasks.txt"; LOGS="$ARTICLE_OUT/logs"
+        fi
         # 1 = one fit per job (gpu:1, OPTIM_CPUS, OPTIM_MEM -- the single-fit
         # request); >1 packs that many fits per node like `replicates`
         G="${ARTICLE_GPUS_PER_NODE:-1}"
         CLONE="$(cd "$SCRIPT_DIR/../.." && pwd)"     # tasks are built AND run from this clone
-        TASKS="$ARTICLE_OUT/tasks.txt"
-        LOGS="$ARTICLE_OUT/logs"
         mkdir -p "$ARTICLE_OUT" "$LOGS"
         if [ ! -f "$TASKS" ] || [ "${ARTICLE_REGEN:-0}" = 1 ]; then
             targs=( --root "$ARTICLE_ROOT" --bids "$BIDS" --out "$ARTICLE_OUT" --kinds "${kinds[@]}"
-                    --n-single "${ARTICLE_N_SINGLE:-10}" --n-heldout "${ARTICLE_N_HELDOUT:-20}" --write "$TASKS" )
+                    --n-single "${ARTICLE_N_SINGLE:-10}" --n-heldout "${ARTICLE_N_HELDOUT:-20}"
+                    --n-recovery "${ARTICLE_N_RECOVERY:-8}" --n-truth-seeds "${ARTICLE_N_TRUTH_SEEDS:-3}"
+                    --recovery-truths ${ARTICLE_RECOVERY_TRUTHS:-donor group}
+                    --variation "${ARTICLE_VARIATION:-1.0}"
+                    --n-refit "${ARTICLE_N_REFIT:-16}"
+                    --refit-inits ${ARTICLE_REFIT_INITS:-1 2 3 4 5 6 7 8 9 10}
+                    --refit-noises ${ARTICLE_REFIT_NOISES:-2001 2002 2003 2004 2005 2006 2007 2008 2009 2010}
+                    --write "$TASKS" )
             [ -n "${ARTICLE_NUM_EPOCHS:-}" ] && targs+=( --num-epochs "$ARTICLE_NUM_EPOCHS" )
             PIXI="$(command -v pixi || echo "$HOME/.pixi/bin/pixi")"
             (cd "$CLONE" && "$PIXI" run --as-is python examples/article/gpu_fit.py tasks "${targs[@]}")
         else
-            echo "[article] reusing $TASKS (ARTICLE_REGEN=1 to rebuild it; kinds args ignored)"
+            echo "[article] reusing $TASKS (ARTICLE_REGEN=1 to rebuild it)"
         fi
         NT=$(grep -cv '^\s*\(#\|$\)' "$TASKS" || true)
         [ "$NT" -gt 0 ] || { echo "ERROR: no tasks in $TASKS" >&2; exit 1; }
@@ -517,7 +532,15 @@ usage: submit_optim.sh <command>
                      "single heldout") from the base population ARTICLE_ROOT,
                      into ARTICLE_OUT, one fit per job (gpu:1; set
                      ARTICLE_GPUS_PER_NODE=4 to pack a node). Rerun to
-                     resubmit only unfinished tasks
+                     resubmit only unfinished tasks. Explicit kinds get their
+                     own tasks_<kinds>.txt + logs_<kinds>/. Recovery knobs:
+                     ARTICLE_N_RECOVERY (8 subjects), ARTICLE_N_TRUTH_SEEDS
+                     (3 donor truths each), ARTICLE_RECOVERY_TRUTHS ("donor
+                     group"), ARTICLE_VARIATION (1.0). Refit knobs (kind
+                     "refits": real-data refits with the base runs' exact
+                     config): ARTICLE_N_REFIT (16 subjects), ARTICLE_REFIT_INITS
+                     ("1 .. 10", base noise), ARTICLE_REFIT_NOISES ("2001 ..
+                     2010", default start)
   conditions [cond ...]
                      held-out fits: every subject of ARTICLE_ROOT x conditions
                      (joint eeg-only bold-only shared template-sc; default all)

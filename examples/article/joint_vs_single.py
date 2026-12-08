@@ -16,7 +16,7 @@ Compares, on the subjects present in every root:
       two end points.
 
     pixi run python examples/article/joint_vs_single.py \\
-        --root new_leadfields/1/atlas-100 \\
+        --root new_leadfields/2/atlas-100 \\
         --eeg-only-root article_fits/single_modality/atlas-100 \\
         --bold-only-root article_fits/single_modality/atlas-100 \\
         --weight-roots 1e4=article_fits/eeg_weight/atlas-100 1e6=article_fits/eeg_weight/atlas-100

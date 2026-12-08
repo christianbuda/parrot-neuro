@@ -8,10 +8,10 @@
 #   examples/article/run_article.sh quick   # cpu with few permutations (minutes)
 #
 # Environment (defaults in brackets):
-#   ROOT [new_leadfields/1/atlas-100]   population of joint fits
+#   ROOT [new_leadfields/2/atlas-100]   population of joint fits
 #   BIDS [/srv/nfs-data/sisko/christian/parrot_LEMON]
 #   OUT  [$ROOT/article]                figures/, tables/, numbers.json
-#   FITS [article_fits]                 where the GPU fits land
+#   FITS [new_leadfields/2/article_fits_eo]  where the GPU fits land (copied back from HPC)
 #   GPUS [2,3,4,5,6,7]                  local GPUs for `gpu`
 #   REPLICATE_ROOTS                     refit roots (space-separated) for the
 #                                       refit-stability + age-across-refits sections
@@ -20,10 +20,10 @@
 ###############################################################################
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-ROOT="${ROOT:-new_leadfields/1/atlas-100}"
+ROOT="${ROOT:-new_leadfields/2/atlas-100}"
 BIDS="${BIDS:-/srv/nfs-data/sisko/christian/parrot_LEMON}"
 OUT="${OUT:-$ROOT/article}"
-FITS="${FITS:-article_fits}"
+FITS="${FITS:-new_leadfields/2/article_fits_eo}"
 GPUS="${GPUS:-2,3,4,5,6,7}"
 PY="pixi run python examples/article"
 MODE="${1:-cpu}"

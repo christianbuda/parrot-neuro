@@ -28,13 +28,21 @@ exactly; only what the experiment changes is overridden.
       CPU only.
 
   recovery
-      Section 4 parameter recovery: draw "true" per-node parameters (group
-      median of each region + ``--variation`` x the between-subject SD,
-      from the population under ``--pop-root``), simulate synthetic EEG
-      (mean PSD over ``--n-target-seeds`` noise realizations) and BOLD with
-      them on this subject's connectome/leadfield, then fit from the default
-      start with the fit's own noise seed (a different realization, so no
-      inverse crime). Writes ``true_params.npz`` next to the usual outputs.
+      Section 4 parameter recovery: build "true" per-node parameters from
+      the population under ``--pop-root`` (best-epoch params, this subject
+      left out of the group map g), simulate synthetic EEG (mean PSD over
+      as many 2-s chunks as the subject's real recording, cut from
+      ``--n-target-seeds`` independent simulations) and BOLD with them on this
+      subject's connectome/leadfield, then fit from the default start with
+      the fit's own noise seed (a different realization, so no inverse
+      crime). ``--truth``:
+        donor  g + ``--variation`` x (another real subject's params - g):
+               a realistic deviation (spatial + cross-parameter structure)
+        group  g itself: what the fit returns when there is NO deviation --
+               the structural/optimizer-bias floor of the deviation metrics
+        iid    g + ``--variation`` x between-subject SD x N(0,1) per node
+      Writes ``true_params.npz``, ``group_params.npz``, ``recovery.json``
+      next to the usual outputs.
 
   fresh-noise
       Section 4: score the fitted (best-epoch) and the starting parameters
@@ -67,10 +75,15 @@ exactly; only what the experiment changes is overridden.
       conditions`` instead takes every base subject x 5 conditions x --halves
       (default A only; building the SC template first if needed); ``--kinds
       coupling --cond-root ...`` one ``coupling`` job per subject that has all
-      three of joint / eeg-only / bold-only.
+      three of joint / eeg-only / bold-only. ``--kinds refits``: the
+      recovery subjects (``--n-refit``) refit on their REAL data with the base
+      run's exact config, from ``--refit-inits`` random starts (base noise
+      seed) and with ``--refit-noises`` noise seeds (default start), one
+      results root per (init, noise) cell -> ``--replicate-roots`` of
+      ``population_params_report_cli.py``.
 
     pixi run python examples/article/gpu_fit.py fit \\
-        --base-run new_leadfields/1/atlas-100/010004_both_joint --variant eeg-only \\
+        --base-run new_leadfields/2/atlas-100/010004_both_joint --variant eeg-only \\
         --out-root article_fits/eeg_only
 """
 from __future__ import annotations
@@ -79,6 +92,7 @@ import argparse
 import dataclasses
 import json
 import sys
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -114,9 +128,11 @@ def cfg_from_run(run_dir: Path, bids: Path, output_dir: Path | None = None, **ov
     return config.BoldFitConfig(subject=subject, output_dir=str(output_dir or run_dir), **kw)
 
 
-def rebuild_with_seed(ctx, noise_seed: int):
+def rebuild_with_seed(ctx, noise_seed: int, t1_eeg: float | None = None):
     """Same subject/forward model/targets, new noise realization (and the
-    network's default start) -- skips reloading the leadfield."""
+    network's default start) -- skips reloading the leadfield. ``t1_eeg``
+    lengthens the EEG simulator only (e.g. many chunks for a synthetic
+    target); ``cfg.t1_eeg`` is left as is (the config ties it to one chunk)."""
     from parrot_neuro.optimization.network import build_network
     from parrot_neuro.optimization.train import build_simulators, learnable_partition
     cfg = dataclasses.replace(ctx.cfg, noise_seed=noise_seed)
@@ -127,7 +143,7 @@ def rebuild_with_seed(ctx, noise_seed: int):
         init_keep=cfg.init_keep, shared_dynamics=cfg.shared_dynamics, fixed_dynamics=cfg.fixed_dynamics,
     )
     sims = build_simulators(
-        network, solver, cfg.t0, cfg.dt, cfg.t1_eeg, cfg.t1_bold, cfg.tr_ms, cfg.bold_downsample_ms,
+        network, solver, cfg.t0, cfg.dt, t1_eeg or cfg.t1_eeg, cfg.t1_bold, cfg.tr_ms, cfg.bold_downsample_ms,
         t1_warmup=cfg.t1_warmup, bold_model=cfg.bold_model,
         balloon_taus=cfg.balloon_taus, balloon_tauf=cfg.balloon_tauf, balloon_tauo=cfg.balloon_tauo,
         balloon_alpha=cfg.balloon_alpha, balloon_Eo=cfg.balloon_Eo, balloon_vo=cfg.balloon_vo,
@@ -168,6 +184,31 @@ def simulate(ctx, diff, channel_indices) -> dict:
     eeg = project_to_scalp(src, channel_indices, ctx.leadfield, ctx.smoothing_blocks, ctx.dipole_labels)
     bold = connectivity.extract_bold_2d(ctx.simulators.simulator_bold(combined))
     return {"eeg_psd": np.asarray(compute_psd(eeg)), "bold": np.asarray(bold)}
+
+
+def simulate_eeg_chunks(ctx, diff, channel_indices) -> np.ndarray:
+    """Scalp PSD of every ``chunk_length`` piece (n_chunks x channels x freqs)
+    of ONE long EEG simulation (``ctx.cfg.t1_eeg`` long) -- the model's twin of
+    the real target, which is the mean PSD over the recording's 2-s chunks
+    (``train.compute_target_psd``). Same settle / stride / projection /
+    ``compute_psd`` as ``simulate`` and the training loss. ``ctx`` must come
+    from ``rebuild_with_seed(..., t1_eeg=...)``; the chunk count follows from
+    the simulated length."""
+    import equinox as eqx
+    import jax.numpy as jnp
+    from parrot_neuro.optimization.forward import project_to_scalp
+    from parrot_neuro.optimization.signal import compute_psd
+    cfg = ctx.cfg
+    if abs(1000.0 / cfg.eeg_stride_ms - cfg.fs) > 1e-6:
+        raise SystemExit(f"eeg_stride_ms={cfg.eeg_stride_ms} does not sample at fs={cfg.fs}")
+    combined = eqx.combine(diff, ctx.static_params)
+    ys = ctx.simulators.simulator_eeg(combined).ys
+    settle, stride = int(cfg.eeg_settle_ms / cfg.dt), int(cfg.eeg_stride_ms / cfg.dt)
+    src = (ys[settle::stride, 1].T - ys[settle::stride, 2].T) * jnp.atleast_2d(ctx.mask_cortical).T
+    eeg = project_to_scalp(src, channel_indices, ctx.leadfield, ctx.smoothing_blocks, ctx.dipole_labels)
+    L = cfg.chunk_length
+    n = eeg.shape[1] // L
+    return np.stack([np.asarray(compute_psd(eeg[:, k * L:(k + 1) * L])) for k in range(n)])
 
 
 def learnable_values(ctx, diff) -> dict:
@@ -276,6 +317,10 @@ def cmd_fit(args) -> None:
                  "sc_template_seed": args.sc_seed}
     if args.num_epochs:
         over["num_epochs"] = args.num_epochs
+    if args.init_seed is not None:            # refits: random start (cfg.init_spread of the bounds)
+        over["init_seed"] = None if args.init_seed == "default" else int(args.init_seed)
+    if args.noise_seed is not None:
+        over["noise_seed"] = args.noise_seed
     probe = cfg_from_run(args.base_run, args.bids)
     out_dir = _out_dir(args.out_root, probe, name)
     cfg = cfg_from_run(args.base_run, args.bids, output_dir=out_dir, **over)
@@ -306,28 +351,48 @@ def cmd_fit(args) -> None:
 # ---------------------------------------------------------------------------
 # recovery
 
-def population_maps(pop_root: Path, bids: Path) -> tuple[dict, dict, list[str]]:
-    """Per-param group median / between-subject SD of every connectome
-    region (final params scattered onto the connectome axis), + G."""
+RECOVERY_PARAMS = "best"     # the param set every article analysis reads (Run.params default)
+
+
+def subject_maps(pop_root: Path, bids: Path, which: str = RECOVERY_PARAMS) -> tuple[dict, list[str]]:
+    """``{sid: {param: row}}``: every subject's fitted params (``which`` set)
+    scattered onto the full connectome axis (NaN where the subject has no
+    node), G as a length-1 array."""
     from params_report_cli import PER_NODE_PARAMS
-    vals, names = {}, None
+    subs, names = {}, None
     for run in load_runs(pop_root, need_sim=False):
         subj = Subject(str(bids), run.sid)
         tc = np.asarray(subj.load.fmri_nodes(run.cfg["atlas"], run.cfg["fmri_task"]).to_conn)
         if names is None:
             names = subj.load.connectivity_labels(run.cfg["atlas"])
-        p = run.params("final")
-        for k, v in p.items():
+        rows = {}
+        for k, v in run.params(which).items():
             if k == "G":
-                vals.setdefault("G", []).append(float(v[0]))
+                rows["G"] = np.array([float(np.ravel(v)[0])])
             elif k in PER_NODE_PARAMS:
-                row = np.full(len(names), np.nan)
-                row[tc] = v
-                vals.setdefault(k, []).append(row)
+                rows[k] = np.full(len(names), np.nan)
+                rows[k][tc] = v
+        subs[run.sid] = rows
+    return subs, names
+
+
+def group_maps(subs: dict, exclude: str | None = None) -> tuple[dict, dict]:
+    """Group median / between-subject SD per param over ``subs`` (leaving
+    ``exclude`` out, so a recovery subject is not part of its own group map)."""
+    keep = [r for s, r in subs.items() if s != exclude]
     med, sd = {}, {}
-    for k, v in vals.items():
-        V = np.asarray(v, float)
+    for k in keep[0]:
+        V = np.asarray([r[k] for r in keep], float)
         med[k], sd[k] = np.nanmedian(V, axis=0), np.nanstd(V, axis=0)
+    return med, sd
+
+
+def population_maps(pop_root: Path, bids: Path, which: str = RECOVERY_PARAMS,
+                    exclude: str | None = None) -> tuple[dict, dict, list[str]]:
+    """Per-param group median / between-subject SD of every connectome
+    region (``which`` params scattered onto the connectome axis), + G."""
+    subs, names = subject_maps(pop_root, bids, which)
+    med, sd = group_maps(subs, exclude)
     return med, sd, names
 
 
@@ -341,40 +406,85 @@ def cmd_recovery(args) -> None:
     if args.num_epochs:
         over["num_epochs"] = args.num_epochs
     probe = cfg_from_run(args.base_run, args.bids)
-    out_dir = _out_dir(args.out_root, probe, f"recovery-v{args.variation:g}-s{args.truth_seed}")
+    sid = probe.subject.subject
+    name = (f"recovery-group" if args.truth == "group"
+            else f"recovery-{args.truth}-v{args.variation:g}-s{args.truth_seed}")
+    out_dir = _out_dir(args.out_root, probe, name)
     cfg = cfg_from_run(args.base_run, args.bids, output_dir=out_dir, **over)
     fit_seed = probe.noise_seed
-    if fit_seed == args.data_noise_seed:
-        raise SystemExit("--data-noise-seed must differ from the fit's noise seed")
+    data_seeds = [args.data_noise_seed + k for k in range(args.n_target_seeds)]
+    # same head model as the population fit? (cfg_from_run swaps in --bids)
+    base_bids = json.loads((args.base_run / "config.json").read_text())["subject"]["bids_root"]
+    if Path(base_bids).resolve() != Path(args.bids).resolve():
+        print(f"[recovery] NOTE: --bids {args.bids} is not the base run's bids root {base_bids}: the leadfield "
+              "and connectome come from --bids -- make sure they are the ones the population was fitted with")
+    lf_key = f"{cfg.leadfield_label}-{float(cfg.spacing):.1f}mm"
+    try:
+        lf_path = cfg.subject.path.leadfield(lf_key)
+        lf_info = {"key": lf_key, "path": str(lf_path), "mtime": lf_path.stat().st_mtime}
+    except Exception as e:                      # provenance only, never fatal
+        lf_info = {"key": lf_key, "error": f"{type(e).__name__}: {e}"}
+    print(f"[recovery] leadfield {lf_info}")
+    if fit_seed in data_seeds:
+        raise SystemExit(f"the fit's noise seed {fit_seed} is one of the data noise seeds {data_seeds} "
+                         "-- pick another --data-noise-seed")
 
-    # -- truth: group map + subject-like deviation, on this subject's nodes
-    med, sd, _ = population_maps(args.pop_root, args.bids)
+    # -- truth on this subject's nodes. The group map leaves this subject out.
+    #    donor: g + variation x (a real other subject's fitted params - g)  -- keeps
+    #           the spatial and cross-parameter structure of real deviations
+    #    iid:   g + variation x between-subject SD x N(0,1), independent per node/param
+    #    group: g itself (the structural/optimizer-bias floor of the deviation metrics)
+    subs, _ = subject_maps(args.pop_root, args.bids)
+    med, sd = group_maps(subs, exclude=sid)
+    donors = sorted(s for s in subs if s != sid)
+    rng = np.random.default_rng([args.truth_seed, zlib.crc32(sid.encode())])
+    donor = None
+    if args.truth == "donor":
+        donor = args.donor or str(rng.choice(donors))
+        if donor not in subs or donor == sid:
+            raise SystemExit(f"--donor {donor!r} is not another subject of --pop-root")
     tc = np.asarray(cfg.subject.load.fmri_nodes(cfg.atlas, cfg.fmri_task).to_conn)
-    rng = np.random.default_rng(args.truth_seed)
     dataset = data.load_subject_eeg(cfg.subject, cfg.eeg_task, cfg.chunk_length)
     ctx = pipeline.build_context(cfg, dataset)
     surface = np.asarray(ctx.mask_cortical) > 0.5
-    truth = {}
+    truth, group = {}, {}
     for lp in cfg.learnable_params:
         span = lp.high - lp.low
         lo, hi = lp.low + 0.02 * span, lp.high - 0.02 * span
-        if lp.location == "coupling":
-            truth[lp.name] = np.clip([med[lp.name] + args.variation * sd[lp.name] * rng.standard_normal()], lo, hi)
-            continue
-        m, s = med[lp.name][tc], sd[lp.name][tc]
-        v = m + args.variation * s * rng.standard_normal(len(tc))
-        live = surface if LIVE_ON.get(lp.name) == "surface" else ~surface
-        v = np.where(live & np.isfinite(v), v, lp.init)          # dead / uncovered nodes keep their start
+        coupling = lp.location == "coupling"
+        g = np.atleast_1d(med[lp.name]) if coupling else med[lp.name][tc]
+        if args.truth == "group":
+            v = g.copy()
+        elif args.truth == "donor":
+            d = np.atleast_1d(subs[donor][lp.name]) if coupling else subs[donor][lp.name][tc]
+            v = g + args.variation * np.where(np.isfinite(d), d - g, 0.0)    # donor gaps: no deviation
+        else:
+            s = np.atleast_1d(sd[lp.name]) if coupling else sd[lp.name][tc]
+            v = g + args.variation * s * rng.standard_normal(len(g))
+        if not coupling:
+            live = surface if LIVE_ON.get(lp.name) == "surface" else ~surface
+            v = np.where(live & np.isfinite(v), v, lp.init)          # dead / uncovered nodes keep their start
         truth[lp.name] = np.clip(v, lo, hi)
+        group[lp.name] = g
 
-    # -- synthetic data from the truth (data noise seeds), BOLD from the first
-    true_diff = with_values(ctx, truth)
-    first = simulate(ctx, true_diff, dataset.channel_indices)
-    psds = [first["eeg_psd"]]
-    for k in range(1, args.n_target_seeds):
-        c = rebuild_with_seed(ctx, args.data_noise_seed + k)
-        psds.append(simulate(c, with_values(c, truth), dataset.channel_indices)["eeg_psd"])
-    target_psd = np.mean(psds, axis=0)
+    # -- synthetic data from the truth (data noise seeds).
+    #    EEG target built like the real one: the mean PSD over as many 2-s chunks
+    #    as this subject's recording has (--n-target-chunks, default len(dataset)),
+    #    cut from --n-target-seeds long simulations (independent noise + start).
+    #    BOLD: one run at the first data seed, like the one real run.
+    n_chunks = args.n_target_chunks or len(dataset)
+    per_seed = -(-n_chunks // args.n_target_seeds)
+    chunk_ms = cfg.chunk_length / cfg.fs * 1000.0
+    t1_long = cfg.eeg_settle_ms + per_seed * chunk_ms
+    psds = []
+    for k in range(args.n_target_seeds):
+        c = rebuild_with_seed(ctx, args.data_noise_seed + k, t1_eeg=t1_long)
+        psds.append(simulate_eeg_chunks(c, with_values(c, truth), dataset.channel_indices))
+    psds = np.concatenate(psds)[:n_chunks]
+    if len(psds) < n_chunks:
+        raise SystemExit(f"only {len(psds)} of {n_chunks} target chunks simulated")
+    target_psd = psds.mean(axis=0)
+    first = simulate(ctx, with_values(ctx, truth), dataset.channel_indices)   # ctx is at the first data seed
     bold = np.asarray(connectivity.filter_sim_bold(jnp.asarray(first["bold"]), cfg.tr_ms))
     if not (np.all(np.isfinite(bold)) and np.all(np.isfinite(target_psd))):
         raise SystemExit("synthetic data not finite -- truth outside a stable regime, try another --truth-seed")
@@ -385,14 +495,17 @@ def cmd_recovery(args) -> None:
                                   sc=dataclasses.replace(fit_ctx.sc, empirical_bold=jnp.asarray(bold)))
     dataclasses.replace(cfg, noise_seed=fit_seed).save(out_dir)
     np.savez(out_dir / "true_params.npz", **truth)
+    np.savez(out_dir / "group_params.npz", **group)          # the leave-one-out group map the truth was built on
     np.savez(out_dir / "init_params.npz",
              **train.extract_learnable_values(fit_ctx.diff_params_init, cfg.learnable_params))
     np.savez(out_dir / "synthetic_data.npz", eeg_psd_target=target_psd, bold=bold,
              mask_cortical=np.asarray(ctx.mask_cortical), to_conn=tc)
     (out_dir / "recovery.json").write_text(json.dumps({
-        "base_run": str(args.base_run), "pop_root": str(args.pop_root), "variation": args.variation,
-        "truth_seed": args.truth_seed, "data_noise_seeds": [args.data_noise_seed + k for k in range(args.n_target_seeds)],
-        "fit_noise_seed": fit_seed}, indent=2))
+        "base_run": str(args.base_run), "pop_root": str(args.pop_root), "params": RECOVERY_PARAMS,
+        "truth": args.truth, "donor": donor, "variation": None if args.truth == "group" else args.variation,
+        "truth_seed": None if args.truth == "group" else args.truth_seed, "data_noise_seeds": data_seeds,
+        "n_target_chunks": int(n_chunks), "real_chunks": int(len(dataset)), "fit_noise_seed": fit_seed,
+        "bids": str(args.bids), "base_bids": base_bids, "leadfield": lf_info}, indent=2))
     result = pipeline.fit(fit_ctx)
     save_fit(fit_ctx, result, out_dir)
     print(f"[recovery] done -> {out_dir}")
@@ -675,6 +788,23 @@ def pick_subjects(root: Path, bids: Path, n: int, seed: int, min_fc: float, max_
     return sorted(picks, key=lambda r: r.sid)
 
 
+def pick_nested(root: Path, bids: Path, n: int, seed: int, min_fc: float, max_eeg_loss: float) -> list:
+    """Like ``pick_subjects`` (young/old balanced among working fits) but
+    nested: one fixed random order per age group, the first n taken -- so a
+    smaller n is a subset of a larger one (the recovery subjects are among
+    the refit subjects). Used by recovery + refits only, so the task lists
+    of the kinds already run do not change."""
+    runs = load_runs(root, need_sim=False)
+    p = participants(bids).set_index("subject")
+    ok = [r for r in runs if r.sid in p.index and np.isfinite(p.age[r.sid])
+          and r.diag.get("fc_corr", np.nan) > min_fc and r.losses["loss_eeg"] < max_eeg_loss]
+    rng = np.random.default_rng(seed)
+    old = [ok[i] for i in rng.permutation(len(ok)) if p.old[ok[i].sid]]
+    young = [ok[i] for i in rng.permutation(len(ok)) if not p.old[ok[i].sid]]
+    k_old = min(len(old), n // 2)
+    return sorted(old[:k_old] + young[:n - k_old], key=lambda r: r.sid)
+
+
 def cmd_tasks(args) -> None:
     py = "pixi run python examples/article/gpu_fit.py"
     common = f"--bids {args.bids}" + (f" --num-epochs {args.num_epochs}" if args.num_epochs else "")
@@ -729,10 +859,32 @@ def cmd_tasks(args) -> None:
                     dest = {"single": "single_modality", "weights": "eeg_weight", "heldout": "heldout"}[kind]
                     lines.append(f"{py} fit --base-run {r.path} --variant {v} --out-root {args.out}/{dest} {common}")
         elif kind == "recovery":
-            for k, r in enumerate(pick_subjects(args.root, args.bids, args.n_recovery, args.seed + 1,
-                                                args.min_fc, args.max_eeg_loss)):
-                lines.append(f"{py} recovery --base-run {r.path} --pop-root {args.root} --truth-seed {k} "
-                             f"--variation {args.variation} --out-root {args.out}/recovery {common}")
+            # per subject: --recovery-truths (donor/iid: --n-truth-seeds each; group: once)
+            for r in pick_nested(args.root, args.bids, args.n_recovery, args.seed + 1,
+                                 args.min_fc, args.max_eeg_loss):
+                for truth in args.recovery_truths:
+                    for k in ([0] if truth == "group" else range(args.n_truth_seeds)):
+                        lines.append(f"{py} recovery --base-run {r.path} --pop-root {args.root} --truth {truth} "
+                                     f"--truth-seed {k} --variation {args.variation} "
+                                     f"--out-root {args.out}/recovery {common}")
+        elif kind == "refits":
+            # same subjects as recovery (same picker + seed): refits of the REAL data with the
+            # base run's exact config, only the start / noise changed. One results root per
+            # (init, noise) cell, as population_params_report_cli.py --replicate-roots expects;
+            # the base population itself is the (default, base-noise) cell.
+            base_noise = None
+            for r in pick_nested(args.root, args.bids, args.n_refit, args.seed + 1, args.min_fc, args.max_eeg_loss):
+                base_noise = int(r.cfg["noise_seed"])
+                cells = [(str(i), base_noise) for i in args.refit_inits] + [("default", n) for n in args.refit_noises]
+                if ("default", base_noise) in cells:
+                    raise SystemExit(f"(default, {base_noise}) is the base run itself -- drop it from the refit seeds")
+                for init, noise in cells:
+                    lines.append(f"{py} fit --base-run {r.path} --variant joint --init-seed {init} --noise-seed {noise} "
+                                 f"--out-root {args.out}/refits/init-{init}_noise-{noise} {common}")
+            roots = sorted({ln.split("--out-root ")[1].split()[0] for ln in lines if " --init-seed " in ln})
+            atlas = load_runs(args.root, need_sim=False)[0].cfg["atlas"]
+            print("refit roots for run_article.sh (REPLICATE_ROOTS, after copying back):\n  "
+                  + " ".join(f"{x}/atlas-{atlas}" for x in roots), file=sys.stderr)
         elif kind == "fresh-noise":
             for r in pick_subjects(args.root, args.bids, args.n_fresh, args.seed + 2, args.min_fc, args.max_eeg_loss):
                 lines.append(f"{py} fresh-noise --base-run {r.path} --out-root {args.out}/fresh_noise --bids {args.bids}")
@@ -769,16 +921,28 @@ def main() -> None:
     p.add_argument("--sc-template", type=Path, default=None, help="template-sc: .npz from `sc-template`")
     p.add_argument("--sc-noise", type=float, default=0.1, help="template-sc: log-normal weight noise std")
     p.add_argument("--sc-seed", type=int, default=0, help="template-sc: noise seed (combined with the subject id)")
+    p.add_argument("--init-seed", default=None,
+                   help="override the start: an int = random start per node (the base run's init_spread), "
+                        "'default' = the homogeneous config init (refits)")
+    p.add_argument("--noise-seed", type=int, default=None, help="override the noise seed (refits)")
     p.add_argument("--skip-diagnostics", action="store_true")
     p.set_defaults(fn=cmd_fit)
 
     p = sub.add_parser("recovery")
     base(p)
     p.add_argument("--pop-root", type=Path, default=DEFAULT_ROOT, help="population the truth is drawn from")
-    p.add_argument("--variation", type=float, default=1.0, help="x between-subject SD added to the group map")
+    p.add_argument("--truth", choices=("donor", "group", "iid"), default="donor",
+                   help="how the true params are built (see the module docstring)")
+    p.add_argument("--donor", default=None, help="donor: subject id (default: drawn with --truth-seed)")
+    p.add_argument("--variation", type=float, default=1.0,
+                   help="donor: x the donor's deviation from g; iid: x the between-subject SD")
     p.add_argument("--truth-seed", type=int, default=0)
     p.add_argument("--data-noise-seed", type=int, default=1001)
-    p.add_argument("--n-target-seeds", type=int, default=4, help="noise realizations averaged into the EEG target")
+    p.add_argument("--n-target-seeds", type=int, default=4,
+                   help="independent long simulations the EEG target chunks are cut from")
+    p.add_argument("--n-target-chunks", type=int, default=None,
+                   help="2-s chunks averaged into the EEG target (default: as many as the subject's real "
+                        "recording, like the real target)")
     p.set_defaults(fn=cmd_recovery)
 
     p = sub.add_parser("fresh-noise")
@@ -815,7 +979,7 @@ def main() -> None:
     p.add_argument("--bids", type=Path, default=DEFAULT_BIDS)
     p.add_argument("--out", default="article_fits", help="out-root prefix of the generated commands")
     p.add_argument("--kinds", nargs="+", default=["single", "weights", "heldout", "recovery", "fresh-noise"],
-                   help="... | conditions (every base subject x --conditions x --halves) | coupling "
+                   help="... | refits (real-data refits from other starts / noise seeds) | conditions (every base subject x --conditions x --halves) | coupling "
                         "(every subject with joint + eeg-only + bold-only fits under --cond-root)")
     p.add_argument("--conditions", nargs="+", default=CONDITIONS)
     p.add_argument("--halves", nargs="+", default=["A"], choices=("A", "B"),
@@ -828,8 +992,16 @@ def main() -> None:
     p.add_argument("--n-weights", type=int, default=5)
     p.add_argument("--weights", nargs="+", default=["1e4", "1e6"], help="1e5 = the base run itself")
     p.add_argument("--n-heldout", type=int, default=20)
-    p.add_argument("--n-recovery", type=int, default=8)
+    p.add_argument("--n-recovery", type=int, default=8, help="recovery: subjects")
+    p.add_argument("--recovery-truths", nargs="+", default=["donor", "group"], choices=("donor", "group", "iid"),
+                   help="recovery: truth kinds per subject (group runs once, the others --n-truth-seeds times)")
+    p.add_argument("--n-truth-seeds", type=int, default=3, help="recovery: donor/iid truths per subject")
     p.add_argument("--variation", type=float, default=1.0)
+    p.add_argument("--n-refit", type=int, default=16, help="refits: subjects (young/old balanced)")
+    p.add_argument("--refit-inits", nargs="+", type=int, default=list(range(1, 11)),
+                   help="refits: random-start seeds, each at the base noise seed")
+    p.add_argument("--refit-noises", nargs="+", type=int, default=list(range(2001, 2011)),
+                   help="refits: noise seeds, each from the default start")
     p.add_argument("--n-fresh", type=int, default=20)
     p.add_argument("--min-fc", type=float, default=0.05)
     p.add_argument("--max-eeg-loss", type=float, default=1e-4)

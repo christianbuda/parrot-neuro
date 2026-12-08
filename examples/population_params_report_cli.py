@@ -196,9 +196,20 @@ def stack_spectra(spectra: list[dict | None], ref_subj) -> dict | None:
     return {"channels": chans, "freqs": freqs, **pos, "pos2d": scalp_positions_2d(ref_subj)}
 
 
-def load_population(results_root: Path, bids_dir: Path, participants_tsv: Path) -> dict:
+PARAM_FILES = {"best": "best_params.npz", "final": "optimized_params.npz"}
+
+
+def load_population(results_root: Path, bids_dir: Path, participants_tsv: Path, which: str = "best") -> dict:
     """Read every finished run under results_root, scatter each subject's
-    per-node params onto the shared connectome axis, and attach age/sex."""
+    per-node params onto the shared connectome axis, and attach age/sex.
+
+    ``which``: ``best`` (default) = the best-epoch params (``best_params.npz``,
+    the set the diagnostics/simulations and every examples/article analysis
+    use; runs without one fall back to the final params) or ``final``
+    (``optimized_params.npz``, the last epoch). Loss histories always come
+    from ``optimized_params.npz``."""
+    if which not in PARAM_FILES:
+        raise ValueError(f"which={which!r}: choose from {list(PARAM_FILES)}")
     run_dirs = sorted(d for d in results_root.iterdir() if d.is_dir() and (d / "config.json").exists())
     incomplete = [d.name for d in run_dirs if not (d / "optimized_params.npz").exists()]
     run_dirs = [d for d in run_dirs if (d / "optimized_params.npz").exists()]
@@ -211,7 +222,11 @@ def load_population(results_root: Path, bids_dir: Path, participants_tsv: Path) 
     for d in run_dirs:
         cfg = json.loads((d / "config.json").read_text())
         sid = cfg["subject"]["subject"]
-        npz = np.load(d / "optimized_params.npz")
+        npz = np.load(d / "optimized_params.npz")            # loss histories / ratios
+        pfile = d / PARAM_FILES[which]
+        if not pfile.exists():
+            pfile = d / "optimized_params.npz"
+        pz = np.load(pfile)                                     # the params themselves
         subj = Subject(str(bids_dir), sid)
         conn_names = subj.load.connectivity_labels(cfg["atlas"])
         if names is None:
@@ -221,14 +236,14 @@ def load_population(results_root: Path, bids_dir: Path, participants_tsv: Path) 
         if cfg["learnable_params"] != ref_cfg["learnable_params"]:
             warnings.warn(f"{d.name}: learnable_params (init/bounds) differ from the first run")
         to_conn = np.asarray(subj.load.fmri_nodes(cfg["atlas"], cfg["fmri_task"]).to_conn)
-        if len(to_conn) != npz[PER_NODE_PARAMS[0]].shape[0]:
-            raise ValueError(f"{d.name}: {npz[PER_NODE_PARAMS[0]].shape[0]} optimized nodes but "
+        if len(to_conn) != pz[PER_NODE_PARAMS[0]].shape[0]:
+            raise ValueError(f"{d.name}: {pz[PER_NODE_PARAMS[0]].shape[0]} optimized nodes but "
                              f"{len(to_conn)} fMRI-aligned nodes in {bids_dir} -- wrong --bids-dir?")
         vals = {}
         for p in PER_NODE_PARAMS:
             v = np.full(len(names), np.nan)
-            if p in npz.files:
-                v[to_conn] = npz[p]
+            if p in pz.files:
+                v[to_conn] = pz[p]
                 present.add(p)
             vals[p] = v
         per_subject.append(vals)
@@ -251,7 +266,8 @@ def load_population(results_root: Path, bids_dir: Path, participants_tsv: Path) 
             "participant_id": f"sub-{sid}", "subject": sid, "run": d.name,
             "gamma_weight": float(cfg.get("gamma_weight", 0.0)),
             "n_nodes": int(len(to_conn)),
-            "G": float(npz["G"][0]),
+            "G": float(np.ravel(pz["G"])[0]),
+            "params_file": pfile.name,
             "eeg_psd_loss": float(np.mean(loss_eeg[-10:])) if len(loss_eeg) else np.nan,
             "bold_loss": float(np.mean(loss_bold[-10:])) if len(loss_bold) else np.nan,
             "eeg_loss_ratio": float(npz["eeg_loss_ratio"]) if "eeg_loss_ratio" in npz.files else np.nan,
@@ -291,7 +307,7 @@ def load_population(results_root: Path, bids_dir: Path, participants_tsv: Path) 
         "bounds": {q["name"]: (q["low"], q["high"]) for q in ref_cfg["learnable_params"]},
         "atlas": ref_cfg["atlas"], "spacing": float(ref_cfg["spacing"]),
         "fmri_task": ref_cfg["fmri_task"], "config": ref_cfg,
-        "incomplete": incomplete,
+        "incomplete": incomplete, "which": which,
         "eeg": stack_spectra(spectra, ref_subj),
     }
 
@@ -751,13 +767,19 @@ def paired_test(a: np.ndarray, b: np.ndarray, Zd: np.ndarray | None) -> dict | N
     return out
 
 
-def identifiability(A: np.ndarray, B: np.ndarray) -> dict:
+def identifiability(A: np.ndarray, B: np.ndarray, n_perm: int = 1000, seed: int = 0) -> dict:
     """A, B: subjects x features, same subject order. Each feature is centred
     per condition (removing the group map, leaving individual deviations) and
     scaled by its pooled SD; then every A subject is Spearman-correlated with
     every B subject. A stable individual profile shows up as a bright diagonal:
     I_self (mean diagonal) > I_others (mean off-diagonal), and a top-1
-    identification accuracy above chance (1/n)."""
+    identification accuracy above chance (1/n).
+
+    p-values by permutation (``n_perm``; 0 = skip): the B subjects are
+    relabelled at random (columns of S shuffled) and accuracy / i_diff
+    recomputed, so the null keeps the real similarity structure. (A binomial
+    test is not valid here: the n argmaxes of one matrix are not independent
+    trials, and the accuracy averages two directions.)"""
     def prep(M):
         M = M.copy()
         with warnings.catch_warnings():
@@ -774,11 +796,23 @@ def identifiability(A: np.ndarray, B: np.ndarray) -> dict:
     RB = (RB - RB.mean(1, keepdims=True)) / RB.std(1, keepdims=True)
     S = RA @ RB.T / A.shape[1]
     n = len(S)
-    off = S[~np.eye(n, dtype=bool)]
-    acc = 0.5 * (np.mean(S.argmax(axis=1) == np.arange(n)) + np.mean(S.argmax(axis=0) == np.arange(n)))
-    return {"S": S, "i_self": float(np.mean(np.diag(S))), "i_others": float(off.mean()),
-            "i_diff": float(np.mean(np.diag(S)) - off.mean()), "accuracy": float(acc), "chance": 1 / n,
-            "p_binom": float(stats.binomtest(int(round(acc * n)), n, 1 / n, alternative="greater").pvalue)}
+    eye = np.eye(n, dtype=bool)
+    idx = np.arange(n)
+
+    def acc_idiff(M):
+        acc = 0.5 * (np.mean(M.argmax(axis=1) == idx) + np.mean(M.argmax(axis=0) == idx))
+        return acc, np.mean(np.diag(M)) - M[~eye].mean()
+
+    acc, idiff = acc_idiff(S)
+    out = {"S": S, "i_self": float(np.mean(np.diag(S))), "i_others": float(S[~eye].mean()),
+           "i_diff": float(idiff), "accuracy": float(acc), "chance": 1 / n,
+           "p_perm": np.nan, "p_perm_idiff": np.nan, "n_perm": int(n_perm)}
+    if n_perm > 0:
+        rng = np.random.default_rng(seed)
+        null = np.array([acc_idiff(S[:, rng.permutation(n)]) for _ in range(n_perm)])
+        out["p_perm"] = float((1 + np.sum(null[:, 0] >= acc)) / (1 + n_perm))
+        out["p_perm_idiff"] = float((1 + np.sum(null[:, 1] >= idiff)) / (1 + n_perm))
+    return out
 
 
 def condition_classifier(XA: np.ndarray, XB: np.ndarray, n_perm: int, C: float, seed: int) -> dict:
@@ -866,7 +900,7 @@ def analyse_condition(pop: dict, popb: dict, ia: np.ndarray, ib: np.ndarray, par
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             map_r = _nan_spearman(np.nanmedian(A, axis=0), np.nanmedian(B, axis=0))
-        ident[p] = identifiability(A, B)
+        ident[p] = identifiability(A, B, args.n_ident_perm, args.seed)
         rr = [x for x in region_rows if x["param"] == p]
         stab_rows.append({
             "param": p, "n_regions": len(cols[p]),
@@ -875,13 +909,13 @@ def analyse_condition(pop: dict, popb: dict, ia: np.ndarray, ib: np.ndarray, par
             "frac_region_icc_c_gt_0.5": float(np.nanmean([x["icc_c"] > 0.5 for x in rr])),
             "global_icc_c": var_stats[f"mean {p}"]["icc_c"], "global_icc_a": var_stats[f"mean {p}"]["icc_a"],
             "group_map_r": map_r,
-            **{k: ident[p][k] for k in ("i_self", "i_others", "i_diff", "accuracy", "p_binom")},
+            **{k: ident[p][k] for k in ("i_self", "i_others", "i_diff", "accuracy", "p_perm", "p_perm_idiff")},
         })
     FA = np.concatenate([VA[p][:, cols[p]] for p in params], axis=1)
     FB = np.concatenate([VB[p][:, cols[p]] for p in params], axis=1)
-    ident["all params"] = identifiability(FA, FB)
+    ident["all params"] = identifiability(FA, FB, args.n_ident_perm, args.seed)
     stab_rows.append({"param": "all params", "n_regions": FA.shape[1],
-                      **{k: ident["all params"][k] for k in ("i_self", "i_others", "i_diff", "accuracy", "p_binom")}})
+                      **{k: ident["all params"][k] for k in ("i_self", "i_others", "i_diff", "accuracy", "p_perm", "p_perm_idiff")}})
     stab_rows.append({"param": "G", "global_icc_c": var_stats["G"]["icc_c"], "global_icc_a": var_stats["G"]["icc_a"]})
     stability = pd.DataFrame(stab_rows)
     region_icc = pd.DataFrame(region_rows)
@@ -1261,7 +1295,7 @@ def analyse_replicates(pop: dict, reps: list[dict], params: list[str], frozen_ce
                     B = np.concatenate([X[q][j][:, cols[q]] for q in params], axis=1)
                 else:
                     A, B = X[p][i][:, cols[p]], X[p][j][:, cols[p]]
-                idn = identifiability(A, B)
+                idn = identifiability(A, B, 0)      # descriptive only: no p-value over refit pairs
                 id_rows.append({"rep_a": labels[i], "rep_b": labels[j], "kind": kind(i, j), "param": p,
                                 **{k: idn[k] for k in ("i_self", "i_others", "i_diff", "accuracy")}})
     ident = pd.DataFrame(id_rows)
@@ -2095,7 +2129,7 @@ def _condition_markdown(cond: dict, c: str, params: list[str]) -> list[str]:
          "also penalizes a systematic shift. Identification: is a subject's individual deviation map in "
          f"{B} most similar to their own map in {A}?", "",
          "| param | regions | median region ICC(C) | median region ICC(A) | regions ICC(C)>0.5 | whole-brain ICC(C) | "
-         "whole-brain ICC(A) | group-map r | I_self | I_others | ident. accuracy | p (binom) |",
+         "whole-brain ICC(A) | group-map r | I_self | I_others | ident. accuracy | p (perm.) |",
          "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     g = lambda r, k, fmt: format(r[k], fmt) if k in r and pd.notna(r[k]) else "-"
     for p in [*params, "all params", "G"]:
@@ -2103,7 +2137,7 @@ def _condition_markdown(cond: dict, c: str, params: list[str]) -> list[str]:
         L.append(f"| {p} | {g(r, 'n_regions', '.0f')} | {g(r, 'region_icc_c', '.2f')} | {g(r, 'region_icc_a', '.2f')} | "
                  f"{g(r, 'frac_region_icc_c_gt_0.5', '.0%')} | {g(r, 'global_icc_c', '.2f')} | {g(r, 'global_icc_a', '.2f')} | "
                  f"{g(r, 'group_map_r', '.2f')} | {g(r, 'i_self', '.3f')} | {g(r, 'i_others', '.3f')} | "
-                 f"{g(r, 'accuracy', '.0%')} | {g(r, 'p_binom', '.2g')} |")
+                 f"{g(r, 'accuracy', '.0%')} | {g(r, 'p_perm', '.2g')} |")
     L += ["", f"Chance identification accuracy: {cond['ident']['all params']['chance']:.1%}. Both fits of a subject "
           "share the structural connectome, the BOLD/FC target, the leadfield, the init and the noise seed, so part of "
           "this identifiability comes from those shared inputs rather than from a condition-invariant trait: read "
@@ -2249,7 +2283,8 @@ def write_markdown(pop: dict, results: dict, params: list[str], frozen: list[str
         f"# Population parameter report -- atlas-{pop['atlas']}",
         "",
         f"Results root `{args.results_root}`, BIDS `{args.bids_dir}`. "
-        f"{len(meta)} finished fits ({len(pop['incomplete'])} run folders without `optimized_params.npz`), "
+        f"{len(meta)} finished fits ({len(pop['incomplete'])} run folders without `optimized_params.npz`; "
+        f"params: {pop['which']} epoch), "
         f"{len(excluded)} excluded (`gamma_weight != 0` or no age). Age groups: young < {args.age_split:g} <= old.",
         "",
         *([f"Condition comparison: the same subjects fit again under `{args.compare_root}` (section 4 of each cohort).", ""]
@@ -2966,14 +3001,14 @@ function renderCondition(){
   if(!cd){ miss.innerHTML='Too few subjects in this cohort have a fit in both conditions.'; return; }
   const st=Object.fromEntries(cd.stability.map(r=>[r.param,r])), ia=cd.ident_all, clf=cd.classifier;
   statTiles('cond-stats', [['paired subjects', cd.n, `${cd.n_young} young / ${cd.n_old} old`],
-    ['identification', `${f(ia.accuracy*100,0)}%`, `all params; chance ${f(ia.chance*100,1)}%, p ${pf(ia.p_binom)}`],
+    ['identification', `${f(ia.accuracy*100,0)}%`, `all params; chance ${f(ia.chance*100,1)}%, p ${pf(ia.p_perm)} (permutation)`],
     ['I_self &minus; I_others', f(ia.i_diff,3), `${f(ia.i_self,3)} vs ${f(ia.i_others,3)}`],
     ['region shifts q&lt;0.05', `${cd.diff_region.filter(r=>r.q_w<0.05).length} / ${cd.diff_region.length}`, `Wilcoxon; adjusted for fit quality: ${cd.diff_region.filter(r=>r.q_ols<0.05).length}`],
     [`AUC &middot; ${A} vs ${B}`, f(clf.params.auc_mean,3), `params; fit quality alone ${f(clf.fit_quality.auc_mean,3)}`]]);
   const cell=(v,d=2)=>v==null?'<td class="num">&ndash;</td>':`<td class="num" style="background:${v>0?seqColor(v*0.8):'transparent'};color:${v>0.6?'var(--surface)':'inherit'}">${f(v,d)}</td>`;
   const pc=v=>v==null?'&ndash;':`${f(v*100,0)}%`;
   document.getElementById('cond-stab').innerHTML=`<tr><th>param</th><th>regions</th><th>region ICC(C)</th><th>region ICC(A)</th><th>regions ICC(C)&gt;0.5</th><th>whole-brain ICC(C)</th><th>whole-brain ICC(A)</th><th>group-map r</th><th>I_self</th><th>I_others</th><th>ident.</th><th>p</th></tr>`+
-    [...PARAMS,'all params','G'].filter(p=>st[p]).map(p=>{ const r=st[p]; return `<tr><td>${p}</td><td class="num">${r.n_regions??'&ndash;'}</td>${cell(r.region_icc_c)}${cell(r.region_icc_a)}<td class="num">${pc(r['frac_region_icc_c_gt_0.5'])}</td>${cell(r.global_icc_c)}${cell(r.global_icc_a)}${cell(r.group_map_r)}<td class="num">${f(r.i_self,3)}</td><td class="num">${f(r.i_others,3)}</td><td class="num">${pc(r.accuracy)}</td><td class="num">${pf(r.p_binom)}</td></tr>`; }).join('');
+    [...PARAMS,'all params','G'].filter(p=>st[p]).map(p=>{ const r=st[p]; return `<tr><td>${p}</td><td class="num">${r.n_regions??'&ndash;'}</td>${cell(r.region_icc_c)}${cell(r.region_icc_a)}<td class="num">${pc(r['frac_region_icc_c_gt_0.5'])}</td>${cell(r.global_icc_c)}${cell(r.global_icc_a)}${cell(r.group_map_r)}<td class="num">${f(r.i_self,3)}</td><td class="num">${f(r.i_others,3)}</td><td class="num">${pc(r.accuracy)}</td><td class="num">${pf(r.p_perm)}</td></tr>`; }).join('');
   document.getElementById('cond-ident-note').innerHTML=`Left: similarity of every subject's ${A} deviation map (rows) to every ${B} map (columns), sorted by age. A bright diagonal means individual profiles survive the change of condition. Right: same-subject vs different-subject similarities. Top-1 accuracy ${f(ia.accuracy*100,0)}% vs chance ${f(ia.chance*100,1)}%.`;
   const fig=k=>D.cond_figs[`${k}|${cohort}`];
   document.getElementById('cond-ident-img').src=fig('ident')||''; document.getElementById('cond-diff-img').src=fig('diff')||'';
@@ -3306,6 +3341,11 @@ def main() -> None:
     ap.add_argument("--n-boot", type=int, default=500, help="bootstrap resamples of the age-classifier pattern")
     ap.add_argument("--bsr-thr", type=float, default=3.0,
                     help="|bootstrap ratio| above which an age-pattern feature counts as stable (default 3)")
+    ap.add_argument("--params", choices=("best", "final"), default="best",
+                    help="param set read from every run: best epoch (best_params.npz, default -- what the "
+                         "diagnostics and the article analyses use) or final epoch (optimized_params.npz)")
+    ap.add_argument("--n-ident-perm", type=int, default=1000,
+                    help="subject-label permutations for the condition identification p-values")
     ap.add_argument("--ref-subject", default=None, help="subject whose dipole cloud carries the glass brains")
     ap.add_argument("--no-brains", action="store_true", help="skip the pyvista glass-brain renders")
     ap.add_argument("--sig-q", type=float, default=0.05,
@@ -3341,7 +3381,7 @@ def main() -> None:
     tab_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"Loading runs under {args.results_root} ...")
-    pop = load_population(args.results_root, args.bids_dir, args.participants or args.bids_dir / "participants.tsv")
+    pop = load_population(args.results_root, args.bids_dir, args.participants or args.bids_dir / "participants.tsv", args.params)
     meta = pop["meta"]
     meta["old"] = meta.age >= args.age_split
     meta["eeg_fit_failed"] = meta.eeg_psd_loss > args.eeg_fail_loss
@@ -3361,7 +3401,7 @@ def main() -> None:
     popb = None
     if args.compare_root:
         print(f"Loading comparison runs under {args.compare_root} ...")
-        popb = load_population(args.compare_root, args.bids_dir, args.participants or args.bids_dir / "participants.tsv")
+        popb = load_population(args.compare_root, args.bids_dir, args.participants or args.bids_dir / "participants.tsv", args.params)
         if [r["name"] for r in popb["regions"]] != [r["name"] for r in pop["regions"]]:
             raise SystemExit("--compare-root uses a different connectome / atlas than --results-root")
         if popb["init"] != pop["init"] or popb["bounds"] != pop["bounds"]:
@@ -3402,7 +3442,7 @@ def main() -> None:
         reps = []
         for root in args.replicate_roots:
             print(f"Loading refits under {root} ...")
-            reps.append(load_population(root, args.bids_dir, args.participants or args.bids_dir / "participants.tsv"))
+            reps.append(load_population(root, args.bids_dir, args.participants or args.bids_dir / "participants.tsv", args.params))
         print(f"  refit stability over {1 + len(reps)} refits ...")
         rep_params = [p for p in params if all(p in x["params"] for x in reps)]
         rep = analyse_replicates(pop, reps, rep_params, frozen_cells, results, popb, args)
