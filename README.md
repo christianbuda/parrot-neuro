@@ -1,89 +1,134 @@
-# Parrot: Brain Simulation Framework
+<p align="center">
+  <img src="assets/logo.png" alt="Parrot logo" width="280">
+</p>
 
-Parrot is a modular brain simulation tool that performs MRI reconstruction, electrical modeling, and simulation. It utilizes Docker containers for reproducible environments and provides a Python interface for easy interaction.
+<h1 align="center">Parrot</h1>
 
-## Features
+<p align="center">
+  <strong>Subject-specific brain modeling, from MRI to EEG forward models.</strong>
+</p>
 
-* **Reconstruction:** Automated pipeline using Freesurfer, SimNIBS (and others to add...).
-* **Electrical Modeling:** Generates electrical properties for forward modelling.
-* **Simulation:** The-Virtual-Brain based simulation engine.
-* **Python API:** Simple interface to run simulations.
+Parrot turns anatomical MRI into detailed head models and leadfields: matrices
+that describe how electrical activity inside the brain appears at scalp
+electrodes. It brings reconstruction, meshing, and forward solvers into one
+container-based pipeline, with a Python interface for exploring the results.
 
-## Prerequisites
+The reconstruction pipeline currently ends at the forward model. JAX-based
+neural-mass simulation and EEG/BOLD parameter fitting are being developed in
+`parrot_neuro.optimization`, toward an integrated brain simulation workflow.
 
-* **Docker:** Must be installed and running.
-* **Linux Bash**
+## What it produces
 
-### Container versions
+- **Subject anatomy:** cortical and deeper brain surfaces, tissue labels, and
+  multi-resolution atlases, using tools including FastSurfer, FreeSurfer,
+  SimNIBS, and HippUnfold.
+- **EEG forward models:** electrode positions, sampled dipoles, head meshes,
+  and leadfields computed with OpenMEEG and DUNEuro.
+- **Structural connectivity:** when diffusion MRI is available, QSIPrep and
+  QSIRecon feed tractography-based connectomes and diffusion tensor processing.
+- **Artifact source models:** eye and muscle source geometry and leadfields
+  for future EEG noise simulation.
+- **Quality-control reports:** per-subject visual checks and a group overview
+  to help inspect the outputs.
 
-External dependencies are pinned by digest in `bin/images.sh` so upstream
-`:latest` releases cannot silently break the pipeline. Parrot's own images are
-pinned to one release version (`PARROT_VERSION`), which output manifests record. Docker and the LEONARDO SIF helpers share this manifest;
-see [image compatibility and SIF cache migration](hpc/leonardo/README.md#image-versions).
+Heavy processing runs in containers. Outputs are organized as BIDS derivatives,
+with manifests recording which files each stage produced and which image it used.
 
-## Installation
+## Getting started
 
-1.  **Clone the repository** (recursive is needed for submodules):
-    ```bash
-    git clone --recursive [https://github.com/your-username/your-repo.git](https://github.com/your-username/your-repo.git)
-    cd your-repo
-    ```
-2. **TODO**
+### Requirements
 
+- Linux with Bash and a running Docker installation.
+- A [BIDS](https://bids.neuroimaging.io/) dataset containing a T1-weighted MRI
+  for each subject. T2, FLAIR, and diffusion MRI are optional.
+- A free [FreeSurfer license](https://surfer.nmr.mgh.harvard.edu/registration.html),
+  saved as `license.txt` at the dataset root.
+- For GPU processing, an NVIDIA GPU with Docker GPU support. Use `--gpus none`
+  for CPU-only execution.
 
-## Usage
+Apptainer is also supported for HPC systems; see the
+[LEONARDO guide](hpc/leonardo/README.md).
 
-### Reading a subject in Python
+### Run the pipeline
+
+```bash
+git clone https://github.com/christianbuda/parrot-neuro.git
+cd parrot-neuro
+
+mkdir -p /path/to/bids/derivatives
+./bin/run_reconstruction.sh /path/to/bids /path/to/bids/derivatives participant \
+    --participant-label 010002 \
+    --threads 16 \
+    --gpus all \
+    --dipole-seed 42
+```
+
+Replace the dataset path and subject ID with your own. Omit
+`--participant-label` to process all subjects. Missing container images are
+downloaded automatically on the first run; no local build is needed.
+
+Completed stages are skipped on subsequent runs using their success logs under
+`derivatives/logs/sub-<ID>/`. The final QC stage runs again to reflect the latest
+outputs.
+
+### Inspect the results
+
+Open `derivatives/qc/sub-<ID>/index.html` for a subject's QC report, or
+`derivatives/qc/index.html` for the group overview. The
+[output directory guide](bin/legend_of_files.txt) describes the full derivatives
+layout and is also copied into the output directory on each run.
+
+## Reading a subject in Python
+
+The Python API reads existing pipeline outputs. Install it from the repository
+with Python 3.12 or newer:
+
+```bash
+python -m pip install -e .
+```
 
 ```python
 from parrot_neuro import Subject
 
-s = Subject("/path/to/bids", "010002")  # or use PARROT_BIDS_ROOT
-print(s.outputs)                        # registered output inventory
-print(s.outputs.find("dipoles", spacing=2.0))
+s = Subject("/path/to/bids", "010002")
+print(s.outputs)                         # Browse registered outputs
+print(s.available_leadfields())
+
 s.set_electrodes(["Cz", "Fz", "Pz"])
 leadfield = s.load.leadfield("duneuroCGAL-2.0mm")
 ```
 
-Paths require manifests under `derivatives/manifests/sub-<ID>/`. Reconstruction
-and EEG/fMRI staging write them at successful step completion, using the actual
-producer image reference. Existing datasets need manifest population separately;
-skipped historical steps are not assigned new provenance. Rebuild the QC image
-(`./bin/build.sh qc`) before running the updated reconstruction hooks.
+Pass the dataset root, containing `derivatives/`, rather than the derivatives
+directory itself. You can also set `PARROT_BIDS_ROOT` and construct a subject
+with `Subject(subject_id="010002")`.
 
-`s.path` returns original files. `s.load.leadfield` selects model electrodes in
-caller order and average-references across those rows. Allowed/default names come
-from the reconstruction-selected JSON; original solver rows follow the full CSV
-montage. `s.electrode_names` and `s.load.electrodes()` describe the current model
-selection. `set_electrodes(None)` restores its default. Recorded EEG and its
-channel metadata are independent; previously returned arrays do not change.
+- `s.path` locates original files; `s.load` reads them into Python.
+- Loaded leadfields follow the selected electrode order and are
+  average-referenced across those electrodes. `s.set_electrodes(None)` restores
+  the default selection.
+- Anatomy, dipoles, metadata, and leadfields are loaded lazily and cached.
+  Copy cached objects before modifying them; `s.clear_cache()` releases them.
+- File access requires output manifests under `derivatives/manifests/sub-<ID>/`.
+  Older datasets need their manifests populated before using the API.
 
-Anatomy, surfaces, dipoles, metadata and transformed leadfields are lazy and cached.
-Cached objects are mutable and shared: copy before modifying them. EEG/BOLD and
-large distances are not cached by default. Volume `use_cache=False` bypasses
-lookup and insertion; `clear_cache()` releases retained objects. The constructor
-has no global cache switch. `has_*` checks physical presence only, not manifest
-registration or QC. Existing QC warn/fail stages are summarized at initialization.
+See [the Python walkthrough](examples/subject_usage.py) for anatomy,
+connectivity, EEG/BOLD access, and further details.
 
-For fMRI alignment, pass the same `task` to weights, distances, connectivity
-labels, BOLD, and dipole-node mappings. Alignment selects usable nodes; it is not
-spatial registration. `normalized=True` on weights means inverse-node-volume
-weights, not max-normalization. See `examples/subject_usage.py` for a fuller tour.
+## Reproducibility and containers
 
-`bin/stage.sh` supplies staging provenance and the shared QC helper. Standalone
-EEG/fMRI container launches must likewise set `PARROT_PRODUCER_TAG` to the image
-reference actually used and expose `containers/parrot_qc` on `PYTHONPATH` (mount
-its `qc/` package when running in a container). Only newly completed outputs are
-registered. The manifest writer still knows producer filenames; changing a
-producer layout requires updating its selections and the contract tests.
+[bin/images.sh](bin/images.sh) is the shared source of image versions. External
+images are pinned by digest, and Parrot images share a release version recorded
+in the output manifests. For image compatibility and SIF cache migration, see
+the [HPC image-version notes](hpc/leonardo/README.md#image-versions).
 
-### 1. Processing Subjects (Bash Pipeline)
-To run reconstruction and modeling on a set of subjects:
+To rebuild Parrot's images after changing container code:
 
 ```bash
-# Syntax: ./bin/run_pipeline.sh -s <subject_id> -d <subjects_dir> -t1 <t1 file>
-./bin/run_pipeline.sh -s mni_nlin_asym_09b -d /path/to/subjects/dir -t1 t1.nii.gz
+./bin/build.sh
 ```
 
 ## Acknowledgments
-https://github.com/ThomasYeoLab/CBIG
+
+Parrot builds on the work of the neuroimaging community, including FastSurfer,
+FreeSurfer, FSL, SimNIBS, HippUnfold, MNE-Python, OpenMEEG, DUNEuro, QSIPrep,
+QSIRecon, and the [CBIG toolbox](https://github.com/ThomasYeoLab/CBIG).
