@@ -12,11 +12,14 @@ charm's output:
   tissuelabels/  the pipeline's own writers, minus their atlas/cerebellum GM-WM overwrite
 
 Air becomes background (a hole in both meshes). The steps left without a log (fiducials,
-electrodes, tetmesh, forwardsolvers) then run normally with run_reconstruction.sh. The
-artifacts stage does not apply: NY has no eye or muscle labels.
+electrodes, tetmesh, forwardsolvers) then run normally with run_reconstruction.sh.
 
-Usage: bin/stage.sh nyhead <src_root> <bids_root> [sub-NYheadSym sub-NYheadAsym]
-  <src_root>   holds NewYorkHead/ as downloaded from parralab.org/nyhead
+HArtMuT's artifact sources are defined in the NY frame, which is these subjects' frame, so the
+`artifacts` mode places HArtMuT's own eye and muscle sources unwarped (minus those too close to
+an electrode), with an identity MNI registration. nyhead_artifacts.sh runs it and the solve.
+
+Usage: bin/stage.sh nyhead <src_root> <bids_root> [artifacts] [sub-NYheadSym sub-NYheadAsym]
+  <src_root>   holds NewYorkHead/ (parralab.org/nyhead) and HArtMuT/HArtMuT_NYhead_small.mat
   <bids_root>  the templates dataset, with both twins already reconstructed
 
 Runs INSIDE the parrot_mri_reconstruction image (needs nibabel and the baked /scripts).
@@ -36,6 +39,7 @@ import trimesh
 from common import manifest_producer
 
 SRC = Path("/src/NewYorkHead")
+HARTMUT = Path("/src/HArtMuT/HArtMuT_NYhead_small.mat")
 DERIV = Path("/dst/derivatives")
 
 # NY subject -> (twin it is copied from, file suffix of the NY variant)
@@ -52,6 +56,7 @@ COPIED_STAGES = ["raw", "fastsurfer", "hippunfold", "fslfirst", "synthstrip", "c
 COPIED_LOGS = ["ingest", "fastsurfer", "hippunfold", "mne", "schaefer", "freesurfersubcortical",
                "fslfirst", "synthstrip", "cerebellum", "bigbrain", "atlas",
                "dipoles-2.0mm", "dipoles-3.0mm", "dipoles-4.0mm"]
+ELECTRODE_GAP_MM = 5.0  # run_reconstruction.sh's --artifact-electrode-gap default
 COPIED_MANIFESTS = ["ingest", "fastsurfer", "recon-lut-fastsurfer", "synthstrip", "atlas",
                     "dipoles-2.0mm", "dipoles-3.0mm", "dipoles-4.0mm"]
 
@@ -277,6 +282,76 @@ def register(sub: str, twin: str) -> None:
     print("  manifests + logs written")
 
 
+def place_artifacts(sub: str) -> None:
+    """HArtMuT's own eye and muscle sources as the artifact dipoles, in the pipeline's layout."""
+    from scipy.io import loadmat
+    from scipy.spatial import cKDTree
+
+    art = loadmat(HARTMUT, struct_as_record=False, squeeze_me=True)["HArtMuT"].artefactmodel
+    labels = np.array([str(x) for x in art.labels])
+    pos, ori = np.asarray(art.pos, float), np.asarray(art.orientation, float)
+    electrodes = np.loadtxt(DERIV / "electrodes" / sub / "landmarks_10-5-full.csv",
+                            delimiter=",", usecols=(1, 2, 3))
+    near = cKDTree(electrodes).query(pos)[0] < ELECTRODE_GAP_MM
+    muscle = np.char.startswith(labels, "Muscle")
+    # "leftright" eye sources are the left and right sources merged: keep the single-eye ones only
+    eyes = np.char.startswith(labels, "Eye") & (np.char.find(labels, "leftright") < 0)
+
+    out = DERIV / "artifacts" / "dipoles" / sub
+    if out.exists():
+        shutil.rmtree(out)
+    counts = {}
+    for name, group in (("eyes", eyes), ("muscle", muscle)):
+        keep = group & ~near
+        d = out / name
+        d.mkdir(parents=True)
+        np.save(d / "dipole_positions.npy", pos[keep])
+        np.save(d / "dipole_volume.npy", np.ones(keep.sum()))  # geometry-only solve ignores it
+        np.save(d / "dipole_preferential_direction.npy", ori[keep])
+        np.save(d / "dipole_labels.npy", labels[keep])
+        np.save(d / "orient_type.npy", np.repeat("A", keep.sum()))
+        if name == "muscle":  # index into the HArtMuT cache's muscle arrays
+            np.save(d / "template_index.npy", np.flatnonzero(keep[muscle]))
+        counts[name] = (int(keep.sum()), int((group & near).sum()))
+    (out / "artifactsources.json").write_text(json.dumps({
+        "source": f"{HARTMUT.name} positions in the NY frame, unwarped (utils/staging/nyhead.py)",
+        "eyes": {"n_dipoles": counts["eyes"][0], "n_dropped_near_electrode": counts["eyes"][1]},
+        "muscle": {"n_total": int(muscle.sum()), "n_kept": counts["muscle"][0],
+                   "n_dropped": counts["muscle"][1], "n_dropped_raycast": 0,
+                   "n_dropped_near_electrode": counts["muscle"][1], "n_solved": counts["muscle"][0],
+                   "n_template": 0, "n_below_fov": 0, "has_neck_fov": True, "solve_muscle": True,
+                   "min_electrode_distance_mm": ELECTRODE_GAP_MM},
+    }, indent=2))
+    # Every tissue is valid: each source stays in the element that contains it, as in HArtMuT.
+    tissues = [line.split(",", 1)[1].strip()
+               for line in (DERIV / "tetmesh" / sub / "labels.txt").read_text().splitlines()[1:]]
+    (out / "solve_groups.json").write_text(json.dumps(
+        [{"name": g, "dipoles_dir": f"artifacts/dipoles/{sub}/{g}", "valid_tissues": tissues,
+          "out_tag": f"_artifact-{g}-CGAL"} for g in ("eyes", "muscle")], indent=2))
+
+    reg = DERIV / "artifacts" / "registration" / sub
+    if reg.exists():
+        shutil.rmtree(reg)
+    reg.mkdir(parents=True)
+    for name in ("mni_to_subject_affine.npy", "subject_to_mni_affine.npy"):
+        np.save(reg / name, np.eye(4))
+    (reg / "registration_qc.json").write_text(json.dumps(
+        {"note": "identity: the New York Head is in the MNI152NLin2009 frame (utils/staging/nyhead.py)"}, indent=2))
+
+    # A previous artifact solve no longer matches these dipoles.
+    for folder, pattern in (("leadfields", "*_artifact-*"), ("forwardsolvers", "*_artifact-*"),
+                            ("manifests", "artifacts-*.json"), ("logs", "artifacts-*_log.txt")):
+        for path in (DERIV / folder / sub).glob(pattern):
+            path.unlink()
+    write_manifest, tag = manifest_producer()
+    for step in ("artifacts-registration", "artifacts-dipoles"):
+        write_manifest(DERIV, sub, step, tag)
+        (DERIV / "logs" / sub / f"{step}_log.txt").write_text(
+            f"Not run: written by utils/staging/nyhead.py from {HARTMUT.name}.\n")
+    print(f"  {sub}: eyes {counts['eyes'][0]} (+{counts['eyes'][1]} dropped), "
+          f"muscle {counts['muscle'][0]} (+{counts['muscle'][1]} dropped) within {ELECTRODE_GAP_MM} mm")
+
+
 def build(sub: str) -> None:
     twin, suffix = TWINS[sub]
     print(f"\n=== {sub} from {twin} + New York Head{suffix or ' (symmetric)'} ===")
@@ -291,13 +366,17 @@ def build(sub: str) -> None:
 
 
 def main() -> None:
-    selected = sys.argv[1:] or list(TWINS)
+    args = sys.argv[1:]
+    artifacts = bool(args) and args[0] == "artifacts"
+    selected = args[artifacts:] or list(TWINS)
     unknown = set(selected) - set(TWINS)
     if unknown:
         raise SystemExit(f"unknown subjects {sorted(unknown)}; choose from {list(TWINS)}")
     for sub in selected:
-        build(sub)
-    print("\nDone. Run run_reconstruction.sh with --stages fiducials,electrodes,tetmesh,forwardsolvers,qc")
+        place_artifacts(sub) if artifacts else build(sub)
+    if not artifacts:
+        print("\nDone. Run run_reconstruction.sh with --stages fiducials,electrodes,tetmesh,forwardsolvers,qc,"
+              "\nthen utils/staging/nyhead_artifacts.sh.")
 
 
 if __name__ == "__main__":
